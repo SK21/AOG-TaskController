@@ -21,7 +21,8 @@
 UdpConnections::UdpConnections(std::shared_ptr<Settings> settings, boost::asio::io_context &ioContext) :
   settings(settings),
   udpConnection(ioContext),
-  udpConnectionAddressDetection(ioContext)
+  udpConnectionAddressDetection(ioContext),
+  udpConnectionLoopback(ioContext)
 {
 	assert(settings && "Settings must not be null");
 }
@@ -54,6 +55,10 @@ void UdpConnections::close()
 {
 	udpConnection.close();
 	udpConnectionAddressDetection.close();
+	if (udpConnectionLoopback.is_open())
+	{
+		udpConnectionLoopback.close();
+	}
 }
 
 std::string UdpConnections::get_bound_ip_address() const
@@ -368,6 +373,43 @@ bool UdpConnections::send_to(const udp::endpoint &endpoint, std::uint8_t src, st
 	if (errorCode)
 	{
 		result = false; // e.g. the receiver has gone; the caller sends again later
+	}
+	return result;
+}
+
+bool UdpConnections::send_to_loopback(std::uint16_t port, std::uint8_t src, std::uint8_t pgn, std::span<std::uint8_t> data)
+{
+	bool result = true;
+	boost::system::error_code errorCode;
+	if (!udpConnectionLoopback.is_open())
+	{
+		// 0.0.0.0 and any free port: a socket bound to the LAN address can't send to 127.x on Windows
+		udpConnectionLoopback.open(udp::v4(), errorCode);
+		if (!errorCode)
+		{
+			udpConnectionLoopback.set_option(boost::asio::socket_base::broadcast(true), errorCode);
+		}
+		if (!errorCode)
+		{
+			udpConnectionLoopback.bind(udp::endpoint(boost::asio::ip::address_v4::any(), 0), errorCode);
+		}
+		if (errorCode && udpConnectionLoopback.is_open())
+		{
+			boost::system::error_code ignored;
+			udpConnectionLoopback.close(ignored);
+		}
+	}
+	if (errorCode)
+	{
+		result = false;
+	}
+	else
+	{
+		std::array<std::uint8_t, 512> txBuffer;
+		const std::size_t length = build_packet(txBuffer, src, pgn, data);
+		const udp::endpoint destination(boost::asio::ip::make_address_v4("127.255.255.255"), port);
+		udpConnectionLoopback.send_to(boost::asio::buffer(txBuffer, length), destination, 0, errorCode);
+		result = !errorCode;
 	}
 	return result;
 }

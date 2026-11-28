@@ -413,6 +413,8 @@ void Application::setup_task_controller_server()
 	tcServer->initialize();
 	tcServer->set_section_control_on_connect(settings->is_section_control_on_connect());
 	tcServer->set_task_totals_active(true); // TODO: make this dynamic based on status in AOG
+	// a RateControl board's master (Proprietary A), for AOG's auto button
+	isobus::CANNetworkManager::CANNetwork.add_any_control_function_parameter_group_number_callback(PROPRIETARY_A_PGN, on_proprietary_a, this);
 	tcFunctionalities = std::make_unique<isobus::ControlFunctionFunctionalities>(tcCF);
 	tcFunctionalities->set_functionality_is_supported(
 	  isobus::ControlFunctionFunctionalities::Functionalities::TaskControllerBasicServer,
@@ -496,6 +498,244 @@ void Application::on_aog_field_opened(const std::string &how)
 	// Saves pressing AOG's SC button after every field change; same effect as PGN 241 "enabled"
 	log("TC") << "AOG " << how << ": switching section control on, as if AOG's SC button was pressed" << std::endl;
 	tcServer->update_section_control_enabled(true);
+}
+
+// ---- An implement's master drives AOG's auto button (RateControl Group3_Step2_Rate_Source_Design.md § 16) ----
+
+namespace
+{
+	std::string hex_address(std::uint8_t address)
+	{
+		std::ostringstream text;
+		text << "0x" << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(address);
+		return text.str();
+	}
+
+	// PROJECT_VERSION "major.minor.patch" -> major, minor
+	std::pair<std::uint8_t, std::uint8_t> project_major_minor()
+	{
+		unsigned major = 0;
+		unsigned minor = 0;
+		std::istringstream text(PROJECT_VERSION);
+		char dot = 0;
+		text >> major >> dot >> minor;
+		return { static_cast<std::uint8_t>(std::min(major, 255U)), static_cast<std::uint8_t>(std::min(minor, 255U)) };
+	}
+}
+
+// CAN stack thread: only queue the message; update_implement_master() checks it on the main thread
+void Application::on_proprietary_a(const isobus::CANMessage &message, void *parent)
+{
+	auto *app = static_cast<Application *>(parent);
+	auto source = message.get_source_control_function();
+	if ((nullptr != app) && (nullptr != source) && (message.get_data_length() >= 8) &&
+	    (source->get_NAME().get_manufacturer_code() == OPEN_AGRICULTURE_CODE) &&
+	    (message.get_uint8_at(0) == 'R') && (message.get_uint8_at(1) == 'C') &&
+	    (message.get_uint8_at(2) == ((RC_MESSAGE_VERSION << 4) | RC_TYPE_MASTER)))
+	{
+		ImplementMasterMessage received;
+		received.address = source->get_address();
+		received.name = source->get_NAME().get_full_name();
+		for (std::uint8_t i = 0; i < 8; i++)
+		{
+			received.data[i] = message.get_uint8_at(i);
+		}
+		std::lock_guard<std::mutex> lock(app->implementMasterMutex);
+		if (app->implementMasterInbox.size() < 32)
+		{
+			app->implementMasterInbox.push_back(received);
+		}
+	}
+}
+
+// AOG sends PGN 229 only while a field is open, and ignores PGN 234 without one
+bool Application::aog_field_open() const
+{
+	return (0 != lastSectionDemandMs) && !isobus::SystemTiming::time_expired_ms(lastSectionDemandMs, SECTION_DEMAND_TIMEOUT_MS);
+}
+
+// PGN 234 to AOG, as RateController sends it (PGN234.cs): byte 0 = 1 auto on / 2 auto off; auto off also holds
+// every section off (off groups 255 / 255) once
+void Application::send_aog_auto(bool on, const std::string &why)
+{
+	std::array<std::uint8_t, 8> data = {};
+	data[0] = on ? 1 : 2;
+	if (!on)
+	{
+		data[5] = 0xFF; // sections 1-8 off
+		data[7] = 0xFF; // sections 9-16 off
+	}
+	const bool sent = udpConnections->send_to_loopback(AOG_SWITCH_PORT, 0x80, 0xEA, data);
+	log("Master") << why << ": AOG auto " << (on ? "on" : "off, sections off") << (sent ? "" : " (send failed)") << std::endl;
+}
+
+void Application::release_master_owner()
+{
+	masterOwnerName.reset();
+	masterOwnerAddress = 0;
+	masterOwnerOn = false;
+	masterOwnerLastMs = 0;
+	aogAutoPending = false;
+	log("Master") << "AOG auto: not driven by an implement" << std::endl;
+}
+
+// Hello to each RateControl client (code 1407, DDOP structure label "R..."), so its board sends its master only
+// to this TC. A client whose pool isn't in yet has no Device object and gets none until it is.
+void Application::send_implement_hellos()
+{
+	const auto version = project_major_minor();
+	const std::array<std::uint8_t, 8> hello = { 'R', 'C', static_cast<std::uint8_t>((RC_MESSAGE_VERSION << 4) | RC_TYPE_HELLO), version.first, version.second, 0xFF, 0xFF, 0xFF };
+	std::size_t count = 0;
+	auto clients = tcServer->get_clients(); // snapshot copy — see get_clients()'s declaration
+	for (auto &client : clients)
+	{
+		if ((nullptr == client.first) || !client.first->get_address_valid() ||
+		    (client.first->get_NAME().get_manufacturer_code() != OPEN_AGRICULTURE_CODE))
+		{
+			continue;
+		}
+		bool rateControl = false;
+		auto &pool = client.second.get_pool();
+		for (std::uint32_t i = 0; i < pool.size(); i++)
+		{
+			auto object = pool.get_object_by_index(i);
+			if (object && object->get_object_type() == isobus::task_controller_object::ObjectTypes::Device)
+			{
+				auto device = std::static_pointer_cast<isobus::task_controller_object::DeviceObject>(object);
+				const std::string label = device->get_structure_label();
+				rateControl = !label.empty() && (label[0] == 'R');
+				break;
+			}
+		}
+		if (rateControl &&
+		    isobus::CANNetworkManager::CANNetwork.send_can_message(PROPRIETARY_A_PGN, hello.data(), hello.size(), tcCF, client.first))
+		{
+			count++;
+		}
+	}
+	if (count != implementHelloCount)
+	{
+		log("Master") << "Hello to " << count << " RateControl implement(s)" << std::endl;
+		implementHelloCount = count;
+	}
+}
+
+void Application::update_implement_master()
+{
+	if (isobus::SystemTiming::time_expired_ms(lastImplementHelloMs, IMPLEMENT_HELLO_INTERVAL_MS))
+	{
+		lastImplementHelloMs = isobus::SystemTiming::get_timestamp_ms();
+		send_implement_hellos();
+	}
+
+	std::vector<ImplementMasterMessage> inbox;
+	{
+		std::lock_guard<std::mutex> lock(implementMasterMutex);
+		inbox.swap(implementMasterInbox);
+	}
+
+	if (!inbox.empty())
+	{
+		auto clients = tcServer->get_clients(); // snapshot copy
+		for (const auto &message : inbox)
+		{
+			// only from a connected TC client: the board's NAME at its address
+			bool isClient = false;
+			for (const auto &client : clients)
+			{
+				if (client.first && client.first->get_address_valid() && (client.first->get_address() == message.address) &&
+				    (client.first->get_NAME().get_full_name() == message.name))
+				{
+					isClient = true;
+					break;
+				}
+			}
+			if (!isClient)
+			{
+				continue;
+			}
+
+			const bool master = (message.data[3] & 0x01) != 0;
+			const bool autoSections = (message.data[3] & 0x02) != 0;
+			const bool terminal = (message.data[3] & 0x04) != 0;
+			const std::string who = "Implement " + hex_address(message.address);
+
+			if (!masterOwnerName)
+			{
+				if (!terminal)
+				{
+					continue;
+				}
+				masterOwnerName = message.name;
+				masterOwnerAddress = message.address;
+				masterOwnerOn = false;
+				log("Master") << who << " drives AOG's auto button (Terminal mode)" << std::endl;
+			}
+			else if (*masterOwnerName != message.name)
+			{
+				if (masterIgnoredLogged.insert(message.name).second)
+				{
+					log("Master") << who << " also sends its master, ignored: " << hex_address(masterOwnerAddress) << " drives AOG" << std::endl;
+				}
+				continue;
+			}
+
+			masterOwnerAddress = message.address;
+			masterOwnerLastMs = std::max<std::uint32_t>(isobus::SystemTiming::get_timestamp_ms(), 1);
+
+			if (!terminal)
+			{
+				log("Master") << who << " left Terminal mode" << std::endl;
+				if (masterOwnerOn)
+				{
+					send_aog_auto(false, who + " left Terminal mode");
+				}
+				release_master_owner();
+				continue;
+			}
+
+			if (master != masterOwnerOn)
+			{
+				masterOwnerOn = master;
+				log("Master") << who << " master " << (master ? "on" : "off") << " (Terminal)" << std::endl;
+				if (!master)
+				{
+					aogAutoPending = false;
+					send_aog_auto(false, who + " master off");
+				}
+				else if (autoSections)
+				{
+					if (aog_field_open())
+					{
+						send_aog_auto(true, who + " master on");
+					}
+					else
+					{
+						aogAutoPending = true;
+						log("Master") << "Master on: no field open in AOG, sent when a field opens" << std::endl;
+					}
+				}
+			}
+		}
+	}
+
+	if (aogAutoPending && masterOwnerOn && aog_field_open())
+	{
+		aogAutoPending = false;
+		send_aog_auto(true, "Field open, implement " + hex_address(masterOwnerAddress) + " master on");
+	}
+
+	// owner silent (board off, CAN unplugged, its TC client gone): AOG's auto off if its master was on (Q2 = A)
+	if (masterOwnerName && isobus::SystemTiming::time_expired_ms(masterOwnerLastMs, IMPLEMENT_MASTER_TIMEOUT_MS))
+	{
+		const std::string who = "Implement " + hex_address(masterOwnerAddress);
+		log("Master") << who << " master lost" << std::endl;
+		if (masterOwnerOn)
+		{
+			send_aog_auto(false, who + " master lost");
+		}
+		release_master_owner();
+	}
 }
 
 void Application::setup_udp_connections()
@@ -782,6 +1022,8 @@ bool Application::update()
 		nmea2000MessageInterface->update();
 	if (vtClient)
 		update_vt_client();
+
+	update_implement_master();
 
 	log_section_demand();
 	static std::uint32_t lastSectionDemandCheckMs = 0;
@@ -2112,6 +2354,7 @@ void Application::stop()
 	{
 		vtClient->terminate();
 	}
+	isobus::CANNetworkManager::CANNetwork.remove_any_control_function_parameter_group_number_callback(PROPRIETARY_A_PGN, on_proprietary_a, this);
 	if (tcServer)
 	{
 		tcServer->terminate();

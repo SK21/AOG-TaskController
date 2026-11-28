@@ -81,6 +81,18 @@ public:
 	bool send_to(const udp::endpoint &endpoint, std::uint8_t src, std::uint8_t pgn, std::span<std::uint8_t> data);
 
 	/**
+	 * @brief Send a packet to a program on this PC (e.g. PGN 234 to AOG's loopback port 15555, as RateController does)
+	 * @details Uses its own socket bound to 0.0.0.0: Windows refuses to send to a 127.x address from the main
+	 * socket, which is bound to the LAN address ("The requested address is not valid in its context").
+	 * @param port The destination port on 127.255.255.255
+	 * @param src The source of the packet
+	 * @param pgn The PGN of the packet
+	 * @param data The data of the packet
+	 * @return True if the packet was sent successfully, false otherwise
+	 */
+	bool send_to_loopback(std::uint16_t port, std::uint8_t src, std::uint8_t pgn, std::span<std::uint8_t> data);
+
+	/**
 	 * @brief The sender of the packet being handled (valid inside the packet callback)
 	 * @return The sender's address and port
 	 */
@@ -117,4 +129,5 @@ private:
 	std::shared_ptr<Settings> settings;
 	udp::socket udpConnection;
 	udp::socket udpConnectionAddressDetection;
+	udp::socket udpConnectionLoopback; ///< For send_to_loopback(), opened on first use
 };

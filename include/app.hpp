@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -189,4 +191,41 @@ private:
 	bool tecuAddressClaimFailed = false;
 	std::map<std::uint64_t, ImplementSnapshot> implementSnapshots;
 	std::map<std::uint16_t, std::string> lastVtStrings;
+
+	// ---- An implement's master drives AOG's auto button (RateControl board in Terminal mode) ----
+	// The board sends its master in a Proprietary A message ('R' 'C', version 1, type 1); AOG-TC turns
+	// AOG's auto button on / off with PGN 234, as RateController does. AOG-TC sends a hello (type 2) to
+	// each RateControl client so a board only sends to this TC (code 1407 is shared by other open-source TCs).
+	struct ImplementMasterMessage
+	{
+		std::uint8_t address = 0;
+		std::uint64_t name = 0;
+		std::array<std::uint8_t, 8> data = {};
+	};
+	static void on_proprietary_a(const isobus::CANMessage &message, void *parent);
+	void update_implement_master();
+	void send_implement_hellos();
+	void send_aog_auto(bool on, const std::string &why);
+	void release_master_owner();
+	bool aog_field_open() const;
+
+	static constexpr std::uint32_t PROPRIETARY_A_PGN = 0xEF00;
+	static constexpr std::uint16_t OPEN_AGRICULTURE_CODE = 1407;
+	static constexpr std::uint8_t RC_MESSAGE_VERSION = 1;
+	static constexpr std::uint8_t RC_TYPE_MASTER = 1;
+	static constexpr std::uint8_t RC_TYPE_HELLO = 2;
+	static constexpr std::uint32_t IMPLEMENT_HELLO_INTERVAL_MS = 2000;
+	static constexpr std::uint32_t IMPLEMENT_MASTER_TIMEOUT_MS = 3000;
+	static constexpr std::uint16_t AOG_SWITCH_PORT = 15555; ///< AOG's loopback port for PGN 234, as RateController uses
+
+	std::mutex implementMasterMutex; ///< The CAN callback runs on the stack's thread
+	std::vector<ImplementMasterMessage> implementMasterInbox;
+	std::optional<std::uint64_t> masterOwnerName; ///< The one implement whose master drives AOG
+	std::uint8_t masterOwnerAddress = 0;
+	bool masterOwnerOn = false; ///< The owner's last master state
+	std::uint32_t masterOwnerLastMs = 0; ///< When the owner's last message came
+	bool aogAutoPending = false; ///< Master on, waiting for AOG to open a field
+	std::set<std::uint64_t> masterIgnoredLogged; ///< Other implements sending their master, logged once each
+	std::uint32_t lastImplementHelloMs = 0;
+	std::size_t implementHelloCount = 0; ///< Clients the last hello went to, for the status log
 };
