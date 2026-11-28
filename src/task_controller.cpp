@@ -856,7 +856,7 @@ bool MyTCServer::on_value_command(std::shared_ptr<isobus::ControlFunction> partn
 	}
 
 	// prescription control state / mode and default rates of the rate elements (step 3)
-	on_rx_value(clients[partner], dataDescriptionIndex, elementNumber, processDataValue);
+	on_rx_value(partner, clients[partner], dataDescriptionIndex, elementNumber, processDataValue);
 
 	// actual rates and totals of the rate elements, for RateController (PGN 0xF5)
 	clients[partner].store_rate_value(elementNumber, dataDescriptionIndex, processDataValue, std::max<std::uint32_t>(isobus::SystemTiming::get_timestamp_ms(), 1));
@@ -1318,7 +1318,7 @@ void MyTCServer::update_rx_confirm(std::shared_ptr<isobus::ControlFunction> clie
 	}
 }
 
-void MyTCServer::on_rx_value(ClientState &state, std::uint16_t ddi, std::uint16_t elementNumber, std::int32_t value)
+void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, std::uint16_t ddi, std::uint16_t elementNumber, std::int32_t value)
 {
 	constexpr std::uint16_t DDI_RX_STATE = 158;
 	constexpr std::uint16_t DDI_RX_MODE = 288; // Actual Prescription Mode
@@ -1357,6 +1357,23 @@ void MyTCServer::on_rx_value(ClientState &state, std::uint16_t ddi, std::uint16_
 			{
 				element.rxState = RxState::Active;
 				log("Rate") << rate_element_text(element) << ": prescription control on" << std::endl;
+			}
+			else if (value == 1 && before != 1 && element.rxState == RxState::Refused && element.channel != 0)
+			{
+				// the implement or its operator turned prescription control back on: while RC's VR is on, follow RC's
+				// setpoints again, starting with the current one (setpoints only go to STARTING / ACTIVE elements)
+				const RateChannel &rate = rateChannels[element.channel - 1];
+				if (rate.vrOn && !rate.lost)
+				{
+					element.rxState = RxState::Active;
+					element.rxWanted = 1;
+					element.noReply = false;
+					log("Rate") << rate_element_text(element) << ": implement turned prescription control on" << std::endl;
+					if (rate.ddi == element.ddi && rate.lastReceivedMs != 0)
+					{
+						send_set_value(client, element.ddi, element.elementNumber, rate.value);
+					}
+				}
 			}
 		}
 		else if (element.rxState == RxState::Starting || element.rxState == RxState::Active)

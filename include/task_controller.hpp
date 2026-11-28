@@ -354,8 +354,9 @@ private:
 	void send_rx_command(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, const RateChannel *rate);
 	/// @brief Confirms 158 after a command: request after RX_CONFIRM_MS, resend after another, "no reply" after RX_TRIES
 	void update_rx_confirm(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, std::uint32_t now);
-	/// @brief The implement reported 158 or 288 for an element: state changes, logs and alarms. Caller must hold clientsMutex.
-	void on_rx_value(ClientState &state, std::uint16_t ddi, std::uint16_t elementNumber, std::int32_t value);
+	/// @brief The implement reported 158 or 288 for an element: state changes, logs and alarms; a REFUSED element whose
+	/// implement turns 158 back on goes ACTIVE and gets the channel's setpoint. Caller must hold clientsMutex.
+	void on_rx_value(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, std::uint16_t ddi, std::uint16_t elementNumber, std::int32_t value);
 	/// @brief Finds 158, 287, 288 and the default rate on the element or a parent, and asks for 158 / 288 on change
 	void find_rx_ddis(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, RateElement &element);
 	static std::string rate_element_text(const RateElement &element);
