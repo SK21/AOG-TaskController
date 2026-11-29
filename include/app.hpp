@@ -158,6 +158,8 @@ private:
 	std::uint32_t lastAogPacketMs = 0;
 	std::optional<udp::endpoint> rateControllerEndpoint; ///< Where RateController's channel info (PGN 0xF4) came from: actuals (0xF5) go back there
 	std::uint32_t lastRateActualsMs = 0; ///< When PGN 0xF5 was last sent
+	std::uint32_t lastRateControllerMs = 0; ///< When RateController's channel info (PGN 0xF4) last came
+	static constexpr std::uint32_t RATE_CONTROLLER_TIMEOUT_MS = 5000; ///< No 0xF4 for this long (RC sends it every 2 s): RC closed, no more 0xF5
 
 	/// @brief Sends each rate channel's actual rate and total to RateController (PGN 0xF5), once a second
 	void send_rate_actuals();

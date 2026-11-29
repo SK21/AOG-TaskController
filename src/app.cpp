@@ -912,6 +912,7 @@ void Application::setup_udp_connections()
 			tcServer->update_rate_channel_info(data[0], ddi, name);
 
 			const udp::endpoint sender = udpConnections->get_last_sender();
+			lastRateControllerMs = isobus::SystemTiming::get_timestamp_ms();
 			if (!rateControllerEndpoint || *rateControllerEndpoint != sender)
 			{
 				log("Rate") << "RateController at " << sender.address().to_string() << ":" << sender.port() << ", actuals (PGN 0xF5) go there" << std::endl;
@@ -1308,6 +1309,13 @@ void Application::send_rate_actuals()
 	// PGN 0xF5 to RateController, per announced channel (elements 0 when none match) and once after it loses them:
 	// [channel][actual DDI lo, hi][rate int32][total DDI lo, hi][total int32][elements][flags][288]
 	// flags: bit 0 rate valid, 1 total valid, 2-3 158 as reported, 4 has 158, 5 no reply
+	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateControllerMs, RATE_CONTROLLER_TIMEOUT_MS))
+	{
+		// RateController has closed (or stopped announcing channels): stop sending to its old port. Its next
+		// 0xF4 sets it again.
+		log("Rate") << "RateController silent for " << RATE_CONTROLLER_TIMEOUT_MS / 1000 << " s, actuals (PGN 0xF5) stopped" << std::endl;
+		rateControllerEndpoint.reset();
+	}
 	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateActualsMs, 1000))
 	{
 		lastRateActualsMs = isobus::SystemTiming::get_timestamp_ms();
