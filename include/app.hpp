@@ -206,6 +206,7 @@ private:
 	void update_implement_master();
 	void send_implement_hellos();
 	void send_aog_auto(bool on, const std::string &why);
+	void send_aog_sections(bool changed, const std::string &why);
 	void release_master_owner();
 	bool aog_field_open() const;
 
@@ -225,6 +226,11 @@ private:
 	bool masterOwnerOn = false; ///< The owner's last master state
 	std::uint32_t masterOwnerLastMs = 0; ///< When the owner's last message came
 	bool aogAutoPending = false; ///< Master on, waiting for AOG to open a field
+	// Section switches from the owner (batch 15b): flags bit 1 = section control auto, bytes 4-7 = 2 bits per
+	// section (0 auto, 1 off, 2 on). PGN 234 is built as RateController's clsSectionControl.SyncAOGNoZones.
+	bool ownerAutoSections = true; ///< The owner's last Auto Sec
+	std::uint32_t ownerSwitches = 0; ///< The owner's last bytes 4-7 (byte 4 lowest)
+	std::optional<bool> aogAutoLast; ///< Auto on / off last sent to AOG while master on; none after master off
 	std::set<std::uint64_t> masterIgnoredLogged; ///< Other implements sending their master, logged once each
 	std::uint32_t lastImplementHelloMs = 0;
 	std::size_t implementHelloCount = 0; ///< Clients the last hello went to, for the status log

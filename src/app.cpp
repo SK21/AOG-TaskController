@@ -511,6 +511,14 @@ namespace
 		return text.str();
 	}
 
+	// two hex digits, no prefix
+	std::string hex_byte(std::uint8_t value)
+	{
+		std::ostringstream text;
+		text << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(value);
+		return text.str();
+	}
+
 	// PROJECT_VERSION "major.minor.patch" -> major, minor
 	std::pair<std::uint8_t, std::uint8_t> project_major_minor()
 	{
@@ -567,6 +575,46 @@ void Application::send_aog_auto(bool on, const std::string &why)
 	}
 	const bool sent = udpConnections->send_to_loopback(AOG_SWITCH_PORT, 0x80, 0xEA, data);
 	log("Master") << why << ": AOG auto " << (on ? "on" : "off, sections off") << (sent ? "" : " (send failed)") << std::endl;
+	if (!on)
+	{
+		aogAutoLast.reset();
+	}
+}
+
+// PGN 234 while the owner's master is on (batch 15b), as RateController's SyncAOGNoZones: auto on / off when
+// it differs from what was sent; with manual sections ON bits for the sections switched on, only when master,
+// Auto Sec or a switch changed (AOG acts on an ON bit each time); OFF bits for the sections switched off on
+// every send (held, as a switch box locked off). Payload: [0] main, [4] ON 1-8, [5] OFF 1-8, [6] ON 9-16, [7] OFF 9-16.
+void Application::send_aog_sections(bool changed, const std::string &why)
+{
+	std::array<std::uint8_t, 8> data = {};
+	std::string autoText;
+	if (!aogAutoLast || (*aogAutoLast != ownerAutoSections))
+	{
+		data[0] = ownerAutoSections ? 1 : 2;
+		aogAutoLast = ownerAutoSections;
+		autoText = ownerAutoSections ? ", auto on" : ", auto off";
+	}
+	for (std::uint8_t s = 0; s < 16; s++)
+	{
+		const std::uint8_t state = (ownerSwitches >> (2 * s)) & 0x03;
+		const std::uint8_t onByte = (s < 8) ? 4 : 6;
+		const std::uint8_t bit = static_cast<std::uint8_t>(1U << (s % 8));
+		if (1 == state)
+		{
+			data[onByte + 1] |= bit; // OFF, held
+		}
+		else if ((2 == state) && changed && !ownerAutoSections)
+		{
+			data[onByte] |= bit; // ON, manual sections
+		}
+	}
+	const bool sent = udpConnections->send_to_loopback(AOG_SWITCH_PORT, 0x80, 0xEA, data);
+	if (changed || !sent)
+	{
+		log("Master") << why << ": AOG" << autoText << ", ON 0x" << hex_byte(data[6]) << hex_byte(data[4]) << ", OFF 0x"
+		              << hex_byte(data[7]) << hex_byte(data[5]) << (sent ? "" : " (send failed)") << std::endl;
+	}
 }
 
 void Application::release_master_owner()
@@ -576,6 +624,9 @@ void Application::release_master_owner()
 	masterOwnerOn = false;
 	masterOwnerLastMs = 0;
 	aogAutoPending = false;
+	ownerAutoSections = true;
+	ownerSwitches = 0;
+	aogAutoLast.reset();
 	log("Master") << "AOG auto: not driven by an implement" << std::endl;
 }
 
@@ -694,6 +745,30 @@ void Application::update_implement_master()
 				continue;
 			}
 
+			// Auto Sec and section switches (batch 15b), logged on each change
+			const std::uint32_t switches = static_cast<std::uint32_t>(message.data[4]) | (static_cast<std::uint32_t>(message.data[5]) << 8) |
+			                               (static_cast<std::uint32_t>(message.data[6]) << 16) | (static_cast<std::uint32_t>(message.data[7]) << 24);
+			bool changed = false;
+			if (autoSections != ownerAutoSections)
+			{
+				ownerAutoSections = autoSections;
+				changed = true;
+				log("Master") << who << " sections " << (autoSections ? "auto" : "manual") << std::endl;
+			}
+			if (switches != ownerSwitches)
+			{
+				for (std::uint8_t s = 0; s < 16; s++)
+				{
+					const std::uint8_t state = (switches >> (2 * s)) & 0x03;
+					if (state != ((ownerSwitches >> (2 * s)) & 0x03))
+					{
+						log("Master") << who << " section " << (s + 1) << " " << ((1 == state) ? "off" : ((2 == state) ? "on" : "auto")) << std::endl;
+					}
+				}
+				ownerSwitches = switches;
+				changed = true;
+			}
+
 			if (master != masterOwnerOn)
 			{
 				masterOwnerOn = master;
@@ -703,17 +778,32 @@ void Application::update_implement_master()
 					aogAutoPending = false;
 					send_aog_auto(false, who + " master off");
 				}
-				else if (autoSections)
+				changed = master;
+			}
+
+			if (masterOwnerOn)
+			{
+				if (changed)
 				{
-					if (aog_field_open())
+					aogAutoPending = true; // the next send carries auto and the ON bits
+				}
+				if (aog_field_open())
+				{
+					// on a change, and every message while a section is held off
+					bool anyOff = false;
+					for (std::uint8_t s = 0; s < 16; s++)
 					{
-						send_aog_auto(true, who + " master on");
+						anyOff = anyOff || (1 == ((ownerSwitches >> (2 * s)) & 0x03));
 					}
-					else
+					if (aogAutoPending || anyOff)
 					{
-						aogAutoPending = true;
-						log("Master") << "Master on: no field open in AOG, sent when a field opens" << std::endl;
+						send_aog_sections(aogAutoPending, who + (changed ? " changed" : " held off"));
+						aogAutoPending = false;
 					}
+				}
+				else if (changed)
+				{
+					log("Master") << "Master on: no field open in AOG, sent when a field opens" << std::endl;
 				}
 			}
 		}
@@ -722,7 +812,7 @@ void Application::update_implement_master()
 	if (aogAutoPending && masterOwnerOn && aog_field_open())
 	{
 		aogAutoPending = false;
-		send_aog_auto(true, "Field open, implement " + hex_address(masterOwnerAddress) + " master on");
+		send_aog_sections(true, "Field open, implement " + hex_address(masterOwnerAddress) + " master on");
 	}
 
 	// owner silent (board off, CAN unplugged, its TC client gone): AOG's auto off if its master was on (Q2 = A)
