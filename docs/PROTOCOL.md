@@ -59,7 +59,7 @@ Source byte identifies the logical sender of a frame. The conventions used today
 | Source | Logical sender |
 |---|---|
 | `0x7C` (124) | **GPS data from AgIO's NMEA parser** — sends PGN `0xD6` only (see §2.5). Not a separate device: AgIO builds this frame from the receiver's NMEA sentences. |
-| `0x70` (112) | **RateController** — rate setpoints and DDI 158 on `0xF2`, rate channel info on `0xF4`. Accepted only from this source |
+| `0x70` (112) | **RateController** — rate setpoints and DDI 158 on `0xF2`, rate channel info on `0xF4`, rate source assignment on `0xF7`. Accepted only from this source |
 | `0x7F` (127) | **AgIO / AgValonia** (the GUI/host application) |
 | `0x80` (128) | **AOG-TaskController** itself |
 
@@ -99,6 +99,7 @@ All PGNs sent **by AgIO/AgValonia to the TC** use source `0x7F`, except `0xD6` (
 | `0xF1` (241) | Section control mode | 1 | `[mode]` where `1` = enabled, `0` = disabled |
 | `0xF2` (242) | Process data | 6 or 7 | `[DDI_lo, DDI_hi, val0, val1, val2, val3]` — DDI is little-endian `uint16`; value is little-endian `int32`. Rate setpoints add `[channel]` (see below) |
 | `0xF4` (244) | Rate channel info | 3 + name | `[channel, DDI_lo, DDI_hi, name...]` — from RateController (source `0x70`); see "Rate channel info" below |
+| `0xF7` (247) | Set an element's rate source | 14 | `[NAME u64, element, DDI, mode, source]` — from RateController (source `0x70`); see below |
 
 #### `0xC9` — Subnet detection
 
@@ -179,6 +180,18 @@ Sent by RateController (source `0x70`) for each rate channel while any of its pr
 
 Matching runs when a DDOP is activated and whenever a channel's type changes. An element that leaves a channel goes OFF (158 = 0; without 158, 0 once); one that joins a channel with a current setpoint (VR on) goes STARTING at once. Every result is logged (`[Rate] Element 7 "Bin 1" (DDI 6) -> channel 1 "Fert"`) and shown on AgOpenGPS's map as a hardware message (`0xDD`, info).
 
+#### `0xF7` — Set an element's rate source
+
+Sent by RateController (source `0x70`) to put an implement's rate element on one of its channels, the same choice as on the VT rate source page (stored in the implement's `rate_assignments.json`). There is no reply: the result shows in the next `0xF6` row, which is sent at once when it changed. Refused while the implement is applying (a section or its work state on); every request is logged (`[Rate] RateController: element 20 (DDI 1) of <NAME> -> Source 1: done`).
+
+| Byte | Field | Notes |
+|---|---|---|
+| 0–7 | Implement NAME | `uint64`, little-endian |
+| 8–9 | Element number | |
+| 10–11 | Rate DDI | `1`, `6` or `11` |
+| 12 | Mode | `0` Auto, `1` Source, `2` None; others ignored |
+| 13 | Source | Channel `1`–`5` for Source, else `0` |
+
 ### 2.6 PGNs outbound (TC → client)
 
 All PGNs sent **by the TC to AgIO/AgValonia** use source `0x80`.
@@ -188,6 +201,7 @@ All PGNs sent **by the TC to AgIO/AgValonia** use source `0x80`.
 | `0xDD` (221) | Hardware message | 2 + T | On event | `[duration, colour, text0, text1, ...]` — `T` = UTF-8 text bytes |
 | `0xF0` (240) | Section heartbeat / state | 2 + ⌈N/8⌉ | 100 ms | `[mode, num_sections, byte0, byte1, ...]` |
 | `0xF5` (245) | Rate channel actuals, to RateController | 16 | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
+| `0xF6` (246) | Implement list row, to RateController | 4 or 22 + texts | On change, and 2 s | See "Implement list" below. Sent to RateController's address, not broadcast |
 
 #### `0xF5` — Rate channel actuals
 
@@ -205,6 +219,28 @@ What the implement reports for each RateController rate channel (see `0xF4`), so
 | 15 | Prescription mode | DDI 288 as the first element with it reports it (1 TC rate, 2 manual, 3 peer, 4/5 max/min override); `0` = unknown or not present |
 
 **Subscriptions.** For each rate element the TC looks for its actual rate DDI (on the element) and an application total of the same kind (DDI 351 or 80 for volume, 352 or 81 for mass, 82 for count; on the element, else the nearest parent element that has one). Each is asked for every 1 s by time-interval measurement command if the DDOP offers that trigger, else on change, else the TC requests the value every second. Each element's result is logged (`[Rate] Element 20 "Rate 1": actual DDI 2 every 1 s, total DDI 351 on element 20 every 1 s`).
+
+#### `0xF6` — Implement list
+
+Every rate element of every connected implement (the rows of the VT rate source page), one message per element, so RateController can build its products from them and assign them with `0xF7`. Sent to the address and port the last `0xF4` came from: at once when any row changed (checked every 250 ms) and every 2 s. The generation changes whenever a row's content changes; a receiver uses a generation once all its rows have arrived, and any different generation starts a new list (it restarts at 1 when the TC restarts).
+
+| Byte | Field | Notes |
+|---|---|---|
+| 0–1 | Generation | `uint16` |
+| 2 | Row | 0-based |
+| 3 | Rows | In this generation. `0` = no rate elements: the message ends here |
+| 4–11 | Implement NAME | `uint64`, little-endian |
+| 12–13 | Element number | |
+| 14–15 | Rate DDI | `1` volume, `6` mass, `11` count per area |
+| 16 | Mode | `0` Auto, `1` Source, `2` None |
+| 17 | Source | The chosen channel for Source, else `0` |
+| 18 | Resolved channel | The channel driving the element now, `0` = none |
+| 19 | Rx state | `0` off, `1` starting, `2` active, `3` refused, `4` fallback |
+| 20 | Flags | bit 0 applying: assignments locked |
+| 21 | Implement number | 1-based position among connected implements, for labels |
+| 22 | Designator length | `n`, 0–32 |
+| 23.. | Designator | The element's DDOP designator, UTF-8, `n` bytes |
+| 23+n.. | Implement name | UTF-8, 0–32 bytes, to the end; empty for an implement without sections |
 
 #### `0xDD` — Hardware message
 

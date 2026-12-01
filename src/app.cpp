@@ -908,6 +908,27 @@ void Application::setup_udp_connections()
 					tcServer->update_rate_rx_request(channel, value);
 				}
 			}
+			else if (pgn == 0xF7 && data.size() >= 14) // 247 - Set an element's rate source: [NAME u64][element][DDI][mode][source]
+			{
+				std::uint64_t clientName = 0;
+				for (std::uint8_t i = 0; i < 8; i++)
+				{
+					clientName |= static_cast<std::uint64_t>(data[i]) << (8 * i);
+				}
+				const std::uint16_t elementNumber = static_cast<std::uint16_t>(data[8] | (data[9] << 8));
+				const std::uint16_t ddi = static_cast<std::uint16_t>(data[10] | (data[11] << 8));
+				const std::uint8_t modeValue = data[12];
+				const std::uint8_t source = data[13];
+				if (modeValue <= static_cast<std::uint8_t>(RateAssignMode::None))
+				{
+					const auto mode = static_cast<RateAssignMode>(modeValue);
+					const RateAssignResult result = tcServer->set_rate_assignment(clientName, elementNumber, ddi, mode, source);
+					const std::string modeText = (mode == RateAssignMode::Auto) ? std::string("Auto") : (mode == RateAssignMode::None) ? std::string("None") : "Source " + std::to_string(source);
+					const char *resultText = (result == RateAssignResult::Done) ? "done" : (result == RateAssignResult::Unchanged) ? "unchanged" : (result == RateAssignResult::Applying) ? "refused, implement applying" : "not found";
+					log("Rate") << "RateController: element " << elementNumber << " (DDI " << ddi << ") of " << clientName << " -> " << modeText << ": " << resultText << std::endl;
+					lastImplementListCheckMs = 0; // the changed row goes back at once
+				}
+			}
 			return;
 		}
 
@@ -1117,6 +1138,7 @@ bool Application::update()
 		send_hardware_message(rateAlert, 10, HW_MSG_ALERT);
 	}
 	send_rate_actuals();
+	send_implement_list();
 	warn_if_late("tcServer->update()", lastTcServerUpdateCallMs, 200);
 	tcServer->update();
 	if (tcFunctionalities)
@@ -1359,6 +1381,101 @@ void Application::send_rate_actuals()
 				actuals.mode
 			};
 			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF5, payload);
+		}
+	}
+}
+
+namespace
+{
+	/// @brief Appends at most maxBytes of text, cut on a UTF-8 character boundary
+	void append_utf8_cut(std::vector<std::uint8_t> &out, const std::string &text, std::size_t maxBytes)
+	{
+		std::size_t length = std::min(text.size(), maxBytes);
+		while ((length > 0) && (length < text.size()) && ((static_cast<std::uint8_t>(text[length]) & 0xC0) == 0x80))
+		{
+			length--; // don't split a multi-byte character
+		}
+		out.insert(out.end(), text.begin(), text.begin() + static_cast<std::ptrdiff_t>(length));
+	}
+}
+
+void Application::send_implement_list()
+{
+	// PGN 0xF6 to RateController, one message per rate element (RC_Isobus_Mode_Design.md § 10.2):
+	// [generation u16][row][rows] then [NAME u64][element][DDI][mode][source][resolved][Rx state][flags: bit 0 applying]
+	// [implement no.][designator length][designator][implement name]; rows 0 = no rate elements (header only)
+	if (!rateControllerEndpoint)
+	{
+		implementRows.clear();
+		implementListSent = false; // a newly linked RC gets the list at once
+		return;
+	}
+	if ((lastImplementListCheckMs != 0) && !isobus::SystemTiming::time_expired_ms(lastImplementListCheckMs, IMPLEMENT_LIST_CHECK_MS))
+	{
+		return;
+	}
+	lastImplementListCheckMs = isobus::SystemTiming::get_timestamp_ms();
+	if (lastImplementListCheckMs == 0)
+	{
+		lastImplementListCheckMs = 1; // 0 means "check now"
+	}
+
+	std::vector<std::vector<std::uint8_t>> rows;
+	for (const auto &assignment : tcServer->get_rate_assignments().rows)
+	{
+		std::vector<std::uint8_t> row;
+		for (std::uint8_t i = 0; i < 8; i++)
+		{
+			row.push_back(static_cast<std::uint8_t>(assignment.clientName >> (8 * i)));
+		}
+		row.push_back(static_cast<std::uint8_t>(assignment.elementNumber & 0xFF));
+		row.push_back(static_cast<std::uint8_t>(assignment.elementNumber >> 8));
+		row.push_back(static_cast<std::uint8_t>(assignment.ddi & 0xFF));
+		row.push_back(static_cast<std::uint8_t>(assignment.ddi >> 8));
+		row.push_back(static_cast<std::uint8_t>(assignment.mode));
+		row.push_back((assignment.mode == RateAssignMode::Source) ? assignment.source : 0);
+		row.push_back(assignment.resolved);
+		row.push_back(static_cast<std::uint8_t>(assignment.rxState));
+		row.push_back(assignment.applying ? 0x01 : 0x00);
+		row.push_back(assignment.clientIndex);
+		std::vector<std::uint8_t> designator;
+		append_utf8_cut(designator, assignment.designator, IMPLEMENT_TEXT_MAX);
+		row.push_back(static_cast<std::uint8_t>(designator.size()));
+		row.insert(row.end(), designator.begin(), designator.end());
+		const auto implement = implementSnapshots.find(assignment.clientName);
+		if (implement != implementSnapshots.end())
+		{
+			append_utf8_cut(row, implement->second.displayName, IMPLEMENT_TEXT_MAX); // empty for an implement without sections
+		}
+		rows.push_back(std::move(row));
+	}
+
+	const bool changed = (rows != implementRows) || !implementListSent;
+	if (changed)
+	{
+		if (rows != implementRows)
+		{
+			implementListGeneration++;
+			log("Rate") << "Implement list to RateController: " << rows.size() << " rate element" << (rows.size() == 1 ? "" : "s") << ", generation " << implementListGeneration << std::endl;
+		}
+		implementRows = std::move(rows);
+	}
+	if (changed || isobus::SystemTiming::time_expired_ms(lastImplementListSentMs, IMPLEMENT_LIST_RESEND_MS))
+	{
+		lastImplementListSentMs = isobus::SystemTiming::get_timestamp_ms();
+		implementListSent = true;
+		const std::uint8_t count = static_cast<std::uint8_t>(std::min<std::size_t>(implementRows.size(), 255));
+		std::vector<std::uint8_t> payload;
+		if (count == 0)
+		{
+			payload = { static_cast<std::uint8_t>(implementListGeneration & 0xFF), static_cast<std::uint8_t>(implementListGeneration >> 8), 0, 0 };
+			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF6, payload);
+		}
+		for (std::uint8_t i = 0; i < count; i++)
+		{
+			payload = { static_cast<std::uint8_t>(implementListGeneration & 0xFF), static_cast<std::uint8_t>(implementListGeneration >> 8), i, count };
+			payload.insert(payload.end(), implementRows[i].begin(), implementRows[i].end());
+			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF6, payload);
 		}
 	}
 }
