@@ -156,6 +156,7 @@ private:
 	static constexpr std::uint32_t GNSS_QUALITY_TIMEOUT_MS = 2000; ///< No PGN 0xD6 for this long = fix quality unknown
 	std::uint32_t lastDistanceMm = 0;
 	std::uint32_t lastAogPacketMs = 0;
+	static constexpr std::uint8_t RATE_CONTROLLER_SOURCE = 0x70; ///< AgIO-framing source of RateController's 0xF2 / 0xF4 (AOG's own 0xF4 comes from 0x7F)
 	std::optional<udp::endpoint> rateControllerEndpoint; ///< Where RateController's channel info (PGN 0xF4) came from: actuals (0xF5) go back there
 	std::uint32_t lastRateActualsMs = 0; ///< When PGN 0xF5 was last sent
 	std::uint32_t lastRateControllerMs = 0; ///< When RateController's channel info (PGN 0xF4) last came
