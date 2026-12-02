@@ -156,11 +156,11 @@ Wraps a single ISO 11783 DDI/value pair. The TC currently dispatches on these DD
 |---|---|---|
 | OFF | Start; RC sends 158 = 0 (VR off); the element leaves its channel | 158 = 0 (confirmed); no 0 setpoint, so the implement uses its own rate. An element without 158 is sent 0 (stop) instead |
 | STARTING | A setpoint arrives for an element that is OFF or in FALLBACK; a new implement / DDOP; "Ask again" | 287 = 1 (if settable), 158 = 1, then the setpoint straight after; confirm |
-| ACTIVE | The implement reports 158 = 1. An element without 158 (or reporting 3, not installed) is ACTIVE at once | Setpoints as above |
-| REFUSED | The implement reports 158 = 0 or 2 while STARTING or ACTIVE, or never replies | Setpoints stop. Logged (`[Rate] Element 20 "Rate 1": implement turned prescription control off`) and shown as an alarm hardware message. **Never asked again by the TC**; only RateController's "Ask again" restarts it |
+| ACTIVE | The implement reports 158 = 1. An element without 158 is ACTIVE at once | Setpoints as above |
+| REFUSED | The implement reports 158 = 0, 2 or 3 (not installed) while STARTING or ACTIVE, or never replies | Setpoints stop. Logged (`[Rate] Element 20 "Rate 1": implement turned prescription control off`) and shown as an alarm hardware message. **Never asked again by the TC**; only RateController's "Ask again" restarts it |
 | FALLBACK | Nothing from RateController for the channel for 3 s (no setpoint, no 158) while STARTING or ACTIVE | With a default rate: 287 = 2 and the default rate. Without: 158 = 0 (hand back). Without either: 0. Alarm hardware message. The next setpoint starts it again |
 
-**Confirming 158.** A lost command changes nothing, so the implement would report nothing. About 1 s after each 158 command without the new state reported, the TC requests 158; if that gets no reply within 1 s, it resends the command (for ON: 287, 158 and the setpoint). After 3 commands without a reply the element is REFUSED (for ON) with **no reply** set (`0xF5` flags bit 5), logged `no reply to prescription control state`. For OFF the TC stops anyway. "No reply" clears when the element reports 158 or a new request starts.
+**Confirming 158.** A lost command changes nothing, so the implement would report nothing. 1.25 s after each 158 command without the new state reported (ISO 11783-3 5.12.2 / 6.8), the TC requests 158; if that gets no reply within 1.25 s, it resends the command (for ON: 287, 158 and the setpoint). After 3 commands without a reply the element is REFUSED (for ON) with **no reply** set (`0xF5` flags bit 5), logged `no reply to prescription control state`. For OFF the TC stops anyway. Any reply answers ON (a refusal is an answer); OFF is answered by 0 or 3 (not installed). "No reply" clears when the element reports 158 or a new request starts.
 
 The sender must send continuously (RateController sends every second), not only on change: 3 s of silence is a lost RateController.
 
