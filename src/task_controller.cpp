@@ -1249,7 +1249,7 @@ void MyTCServer::start_rate_element(std::shared_ptr<isobus::ControlFunction> cli
 	element.noReply = false;
 	element.rxTries = 0;
 	element.rxWanted = 1;
-	if (element.has158 && element.rxReported != 3) // 3 = not installed: as no 158
+	if (element.has158) // a 158 = 3 (not installed) reply is a refusal, like 0 or 2
 	{
 		element.rxState = RxState::Starting;
 		log("Rate") << rate_element_text(element) << ": asking for prescription control (287 = 1, 158 = 1)" << std::endl;
@@ -1267,7 +1267,7 @@ void MyTCServer::hand_back_rate_element(std::shared_ptr<isobus::ControlFunction>
 	element.noReply = false;
 	element.rxTries = 0;
 	element.rxWanted = 0;
-	if (element.has158 && element.rxReported != 3)
+	if (element.has158)
 	{
 		send_rx_command(client, element, nullptr); // no 0 setpoint: in manual the implement uses its own rate
 	}
@@ -1346,19 +1346,19 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 		element.rxReported = value;
 		element.rxReportedMs = now;
 		element.noReply = false;
-		if (element.rxConfirming && (value == element.rxWanted || element.rxWanted == 1))
+		if (element.rxConfirming && (value == element.rxWanted || element.rxWanted == 1 || value == 3))
 		{
-			element.rxConfirming = false; // answered (a refusal is an answer too)
+			element.rxConfirming = false; // answered (a refusal is an answer too; 3 = not installed answers OFF too)
 		}
 
-		if (value == 1 || value == 3)
+		if (value == 1)
 		{
 			if (element.rxState == RxState::Starting)
 			{
 				element.rxState = RxState::Active;
 				log("Rate") << rate_element_text(element) << ": prescription control on" << std::endl;
 			}
-			else if (value == 1 && before != 1 && element.rxState == RxState::Refused && element.channel != 0)
+			else if (before != 1 && element.rxState == RxState::Refused && element.channel != 0)
 			{
 				// the implement or its operator turned prescription control back on: while RC's VR is on, follow RC's
 				// setpoints again, starting with the current one (setpoints only go to STARTING / ACTIVE elements)
@@ -1378,10 +1378,11 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 		}
 		else if (element.rxState == RxState::Starting || element.rxState == RxState::Active)
 		{
-			// 0 or 2: the implement or its operator chose this. Never asked again by itself.
+			// 0, 2 or 3 (not installed): the implement or its operator chose this. Never asked again by itself.
 			const bool wasActive = element.rxState == RxState::Active;
 			element.rxState = RxState::Refused;
 			const std::string what = (value == 2) ? "reports a prescription control error" :
+			  (value == 3) ? "reports prescription control not installed" :
 			  (wasActive ? "turned prescription control off" : "refused prescription control");
 			log("Rate") << rate_element_text(element) << ": implement " << what << std::endl;
 			pendingRateAlerts.push_back(element.designator + ": " + what);
@@ -1662,7 +1663,7 @@ void MyTCServer::update_rate_setpoints()
 						send_set_value(client.first, element.ddi, element.elementNumber, element.defaultRate);
 						how = "default rate " + std::to_string(element.defaultRate);
 					}
-					else if (element.has158 && element.rxReported != 3)
+					else if (element.has158)
 					{
 						hand_back_rate_element(client.first, element, RxState::Fallback);
 						how = "handed back (158 = 0)";

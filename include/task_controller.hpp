@@ -337,7 +337,7 @@ private:
 	void match_rate_elements(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, bool reportAll);
 	static constexpr std::uint32_t RATE_RESEND_MS = 1000;
 	static constexpr std::uint32_t RATE_TIMEOUT_MS = 3000; ///< Nothing from RC this long: FALLBACK (step 3 D1)
-	static constexpr std::uint32_t RX_CONFIRM_MS = 1000; ///< 158 unconfirmed this long after a command: request it; again: resend
+	static constexpr std::uint32_t RX_CONFIRM_MS = 1250; ///< 158 unconfirmed this long after a command: request it; again: resend (ISO 11783-3 5.12.2 / 6.8)
 	static constexpr std::uint8_t RX_TRIES = 3; ///< Commands without a reply before "no reply"
 
 	/// @brief Sends the setpoint to every element on the channel that uses the given DDI and takes RC's rate
