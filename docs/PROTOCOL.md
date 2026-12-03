@@ -195,7 +195,7 @@ All PGNs sent **by the TC to AgIO/AgValonia** use source `0x80`.
 |---|---|---|---|---|
 | `0xDD` (221) | Hardware message | 2 + T | On event | `[duration, colour, text0, text1, ...]` — `T` = UTF-8 text bytes |
 | `0xF0` (240) | Section heartbeat / state | 2 + ⌈N/8⌉ | 100 ms | `[mode, num_sections, byte0, byte1, ...]` |
-| `0xF5` (245) | Rate channel actuals, to RateController | 16 | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
+| `0xF5` (245) | Rate channel actuals, to RateController | 24 | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
 | `0xF6` (246) | Implement list row, to RateController | 4 or 22 + texts | On change, and 2 s | See "Implement list" below. Sent to RateController's address, not broadcast |
 
 #### `0xF5` — Rate channel actuals
@@ -210,10 +210,21 @@ What the implement reports for each RateController rate channel (see `0xF4`), so
 | 7–8 | Total DDI | `351` (mL), `352` (g) or `82` (count); `0` = no total |
 | 9–12 | Total | `int32`: sum of the elements' application totals in that unit (a total on a shared parent element counted once; DDI 80 (L) and 81 (kg) are converted to mL and g) |
 | 13 | Elements | Elements matched to the channel |
-| 14 | Flags | bit 0 rate valid, bit 1 total valid, bits 2–3 DDI 158 as reported (0 off, 1 on, 2 error, 3 not installed; with several elements, 1 only if every element with 158 reports 1, else the lowest other value), bit 4 channel has 158, bit 5 no reply to 158 (any element) |
+| 14 | Flags | bit 0 rate valid, bit 1 total valid, bits 2–3 DDI 158 as reported (0 off, 1 on, 2 error, 3 not installed; with several elements, 1 only if every element with 158 reports 1, else the lowest other value), bit 4 channel has 158, bit 5 no reply to 158 (any element), bit 6 width valid, bit 7 area valid |
 | 15 | Prescription mode | DDI 288 as the first element with it reports it (1 TC rate, 2 manual, 3 peer, 4/5 max/min override); `0` = unknown or not present |
+| 16–19 | Working width | `int32`, mm: the width the channel's implements work with now (see below) |
+| 20–23 | Area | `int32`, m²: the area the channel's implements have worked (see below) |
 
-**Subscriptions.** For each rate element the TC looks for its actual rate DDI (on the element) and an application total of the same kind (DDI 351 or 80 for volume, 352 or 81 for mass, 82 for count; on the element, else the nearest parent element that has one). Each is asked for every 1 s by time-interval measurement command if the DDOP offers that trigger, else on change, else the TC requests the value every second. Each element's result is logged (`[Rate] Element 20 "Rate 1": actual DDI 2 every 1 s, total DDI 351 on element 20 every 1 s`).
+Older senders sent 16 bytes; a receiver should accept both.
+
+**Width and area.** Per rate element the TC looks for DDI 67 Actual Working Width and DDI 116 Total Area, each on the element or the nearest parent element that has it (usually 67 on the boom, 116 on the bin or the device), and subscribes as for the total.
+- **Width:** each width element counted once, so two bins under one boom give one boom width and implements side by side add up. An implement without DDI 67: the DDOP widths (DDI 68) of its sections reporting on.
+- **Area:** per implement the largest of its elements' areas (its bins work the same ground), added up over implements. An implement without DDI 116: the TC counts width × the tractor's speed (from AOG, PGN 242 DDI 397) × time, from 0 when the implement connects.
+- Both are states, not rates: valid from the first value while the implement stays connected (bits 6–7 set whenever the channel has elements).
+- **A drop in the area is a reset** (e.g. the operator reset the implement's area, or a fallback count restarted on reconnect): a receiver adds up the increases between frames and ignores a drop.
+- Logged per channel when they become valid or are lost, on a width change over 1 %, and at most every 30 s while the area changes (`[Rate] Channel 1: width 30480 mm, area 0.84 ha`).
+
+**Subscriptions.** For each rate element the TC looks for its actual rate DDI (on the element) and an application total of the same kind (DDI 351 or 80 for volume, 352 or 81 for mass, 82 for count; on the element, else the nearest parent element that has one). Each is asked for every 1 s by time-interval measurement command if the DDOP offers that trigger, else on change, else the TC requests the value every second. Each element's result is logged (`[Rate] Element 20 "Rate 1": actual DDI 2 every 1 s, total DDI 351 on element 20 every 1 s`, then `width DDI 67 on element 1 on change, area DDI 116 on element 20 every 1 s`).
 
 #### `0xF6` — Implement list
 

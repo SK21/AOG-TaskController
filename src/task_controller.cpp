@@ -462,7 +462,60 @@ void ClientState::store_rate_value(std::uint16_t elementNumber, std::uint16_t dd
 			element.totalValue = value; // a parent's total is kept by every rate element under it
 			element.totalMs = nowMs;
 		}
+		if (ddi == static_cast<std::uint16_t>(isobus::DataDescriptionIndex::ActualWorkingWidth) && element.hasWidth && element.widthElement == elementNumber)
+		{
+			element.widthValue = value; // a parent's width (the boom) is kept by every rate element under it
+			element.widthMs = nowMs;
+		}
+		if (ddi == static_cast<std::uint16_t>(isobus::DataDescriptionIndex::TotalArea) && element.hasArea && element.areaElement == elementNumber)
+		{
+			element.areaValue = value;
+			element.areaMs = nowMs;
+		}
 	}
+}
+
+void ClientState::set_section_width_mm(std::uint8_t section, std::int32_t widthMm)
+{
+	if (section < numberOfSections)
+	{
+		if (sectionWidthsMm.size() < numberOfSections)
+		{
+			sectionWidthsMm.resize(numberOfSections, 0);
+		}
+		sectionWidthsMm[section] = std::max<std::int32_t>(0, widthMm);
+	}
+}
+
+std::int32_t ClientState::get_active_section_width_mm() const
+{
+	std::int64_t result = 0;
+	for (std::uint8_t i = 0; i < numberOfSections && i < sectionWidthsMm.size(); i++)
+	{
+		if (get_section_actual_state(i) == SectionState::ON)
+		{
+			result += sectionWidthsMm[i];
+		}
+	}
+	return static_cast<std::int32_t>(std::min<std::int64_t>(result, INT32_MAX));
+}
+
+void ClientState::add_fallback_area(std::int32_t widthMm, std::int32_t speedMmPerSecond, std::uint32_t nowMs)
+{
+	if (fallbackAreaMs != 0)
+	{
+		const std::uint32_t elapsedMs = nowMs - fallbackAreaMs;
+		if (elapsedMs <= 5000 && widthMm > 0) // a long gap (no updates) counts nothing
+		{
+			fallbackAreaM2 += (static_cast<double>(widthMm) / 1000.0) * (std::abs(static_cast<double>(speedMmPerSecond)) / 1000.0) * (elapsedMs / 1000.0);
+		}
+	}
+	fallbackAreaMs = std::max<std::uint32_t>(nowMs, 1);
+}
+
+std::int32_t ClientState::get_fallback_area_m2() const
+{
+	return static_cast<std::int32_t>(std::min<double>(fallbackAreaM2, INT32_MAX));
 }
 
 MyTCServer::MyTCServer(std::shared_ptr<isobus::InternalControlFunction> internalControlFunction,
@@ -639,6 +692,11 @@ bool MyTCServer::activate_object_pool(std::shared_ptr<isobus::ControlFunction> p
 		for (std::uint8_t i = 0; i < numberOfSections && i < sectionElementNumbers.size(); i++)
 		{
 			state.set_element_number_for_section(i, sectionElementNumbers[i]);
+			// the DDOP width (DDI 68), for the working width of an implement without DDI 67 (§ 12b)
+			if (i < geometryRows.size() && geometryRows[i].section.width_mm.exists())
+			{
+				state.set_section_width_mm(i, geometryRows[i].section.width_mm.get());
+			}
 		}
 
 		// Scan the DDOP to determine which section control method the device supports
@@ -1836,7 +1894,38 @@ void MyTCServer::subscribe_rate_actuals(std::shared_ptr<isobus::ControlFunction>
 		  nullptr;
 	}
 
+	// working width (DDI 67, usually on the boom) and area (DDI 116), each on the element or the nearest parent that
+	// has it (RC_Isobus_Mode_Design.md § 12b); without them the TC uses the sections' widths and counts the area itself
+	auto findUp = [&](std::uint16_t ddi, bool &found, std::uint16_t &foundElement, bool &poll, const char *name) -> std::string {
+		std::string text = std::string("no ") + name + " (TC works it out)";
+		auto search = rateElement;
+		for (int depth = 0; search && !found && depth < 8; depth++)
+		{
+			auto processData = child_process_data(pool, *search, ddi);
+			if (processData)
+			{
+				found = true;
+				foundElement = search->get_element_number();
+				text = std::string(name) + " DDI " + std::to_string(ddi) + " on element " + std::to_string(foundElement) + " " + subscribe(*processData, foundElement, poll);
+			}
+			auto parent = pool.get_object_by_id(search->get_parent_object());
+			search = (parent && parent->get_object_type() == isobus::task_controller_object::ObjectTypes::DeviceElement && parent != search) ?
+			  std::dynamic_pointer_cast<isobus::task_controller_object::DeviceElementObject>(parent) :
+			  nullptr;
+		}
+		return text;
+	};
+	const std::string widthText = findUp(static_cast<std::uint16_t>(isobus::DataDescriptionIndex::ActualWorkingWidth), element.hasWidth, element.widthElement, element.pollWidth, "width");
+	const std::string areaText = findUp(static_cast<std::uint16_t>(isobus::DataDescriptionIndex::TotalArea), element.hasArea, element.areaElement, element.pollArea, "area");
+
 	log("Rate") << "Element " << element.elementNumber << " \"" << element.designator << "\": " << actualText << ", " << totalText << std::endl;
+	log("Rate") << "Element " << element.elementNumber << " \"" << element.designator << "\": " << widthText << ", " << areaText << std::endl;
+}
+
+void MyTCServer::set_ground_speed_mm_s(std::int32_t speedMmPerSecond)
+{
+	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
+	groundSpeedMmPerSecond = speedMmPerSecond;
 }
 
 std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
@@ -1845,10 +1934,33 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 	const std::uint32_t now = isobus::SystemTiming::get_timestamp_ms();
 	std::vector<RateChannelActuals> result;
 
+	// each implement's own area count (used for elements without DDI 116): its width (DDI 67 if it reports it,
+	// else the DDOP widths of the sections on) x the tractor's speed x time (§ 12b)
+	for (auto &client : clients)
+	{
+		std::int32_t widthMm = client.second.get_active_section_width_mm();
+		for (const auto &element : client.second.get_rate_elements())
+		{
+			if (element.hasWidth && element.widthMs != 0)
+			{
+				widthMm = element.widthValue;
+				break;
+			}
+		}
+		client.second.add_fallback_area(widthMm, groundSpeedMmPerSecond, now);
+	}
+
 	for (std::uint8_t channel = 1; channel <= MAX_RATE_CHANNELS; channel++)
 	{
 		RateChannelActuals actuals;
 		actuals.channel = channel;
+		// width: each width element (or an implement's sections) once, so two bins on one boom count one boom and
+		// implements side by side add up; area: per implement the largest of its elements' areas (its bins cover the
+		// same ground), added up over implements
+		std::vector<std::pair<isobus::ControlFunction *, std::uint32_t>> widthsCounted;
+		std::int64_t widthSum = 0;
+		bool widthSeen = false;
+		std::map<isobus::ControlFunction *, std::int32_t> areaByClient;
 		std::int64_t rateSum = 0;
 		std::uint8_t rateCount = 0;
 		std::int64_t totalSum = 0;
@@ -1896,6 +2008,34 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 				if (element.pollTotal)
 				{
 					send_request_value(client.first, element.totalDdi, element.totalElement);
+				}
+				if (element.hasWidth && element.pollWidth)
+				{
+					send_request_value(client.first, static_cast<std::uint16_t>(isobus::DataDescriptionIndex::ActualWorkingWidth), element.widthElement);
+				}
+				if (element.hasArea && element.pollArea)
+				{
+					send_request_value(client.first, static_cast<std::uint16_t>(isobus::DataDescriptionIndex::TotalArea), element.areaElement);
+				}
+
+				// width and area are states, not rates: valid from the first value while the implement is connected
+				const bool widthReported = element.hasWidth && element.widthMs != 0;
+				const std::pair<isobus::ControlFunction *, std::uint32_t> widthKey(client.first.get(), widthReported ? element.widthElement : 0x10000u);
+				if (std::find(widthsCounted.begin(), widthsCounted.end(), widthKey) == widthsCounted.end())
+				{
+					widthsCounted.push_back(widthKey);
+					widthSum += widthReported ? element.widthValue : client.second.get_active_section_width_mm();
+					widthSeen = true;
+				}
+				const std::int32_t area = (element.hasArea && element.areaMs != 0) ? element.areaValue : client.second.get_fallback_area_m2();
+				auto areaEntry = areaByClient.find(client.first.get());
+				if (areaEntry == areaByClient.end())
+				{
+					areaByClient[client.first.get()] = area;
+				}
+				else
+				{
+					areaEntry->second = std::max(areaEntry->second, area);
 				}
 
 				if (element.actualDdi != 0 && element.actualMs != 0 && !isobus::SystemTiming::time_expired_ms(element.actualMs, RATE_ACTUAL_FRESH_MS))
@@ -1949,6 +2089,44 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		if (noReply)
 		{
 			actuals.flags |= 0x20;
+		}
+		if (widthSeen)
+		{
+			actuals.widthMm = static_cast<std::int32_t>(std::max<std::int64_t>(0, std::min<std::int64_t>(widthSum, INT32_MAX)));
+			actuals.flags |= 0x40;
+		}
+		if (!areaByClient.empty())
+		{
+			std::int64_t areaSum = 0;
+			for (const auto &entry : areaByClient)
+			{
+				areaSum += std::max<std::int32_t>(0, entry.second);
+			}
+			actuals.areaM2 = static_cast<std::int32_t>(std::min<std::int64_t>(areaSum, INT32_MAX));
+			actuals.flags |= 0x80;
+		}
+
+		// log width / area: when they become valid or are lost, on a width change over 1 %, and at most every 30 s
+		// while the area changes
+		const std::uint8_t widthAreaFlags = actuals.flags & 0xC0;
+		const std::int32_t loggedWidth = widthLoggedMm[channel - 1];
+		const bool widthChanged = std::abs(static_cast<std::int64_t>(actuals.widthMm) - loggedWidth) * 100 > std::max<std::int64_t>(loggedWidth, 100);
+		const bool areaDue = (actuals.areaM2 != areaLoggedM2[channel - 1]) && isobus::SystemTiming::time_expired_ms(widthAreaLoggedMs[channel - 1], 30000);
+		if (widthAreaFlags != widthAreaLoggedFlags[channel - 1] || (widthAreaFlags != 0 && (widthChanged || areaDue)))
+		{
+			if (widthAreaFlags == 0)
+			{
+				log("Rate") << "Channel " << int(channel) << ": no width / area" << std::endl;
+			}
+			else
+			{
+				log("Rate") << "Channel " << int(channel) << ": width " << actuals.widthMm << " mm, area " << std::fixed << std::setprecision(2)
+				            << (actuals.areaM2 / 10000.0) << " ha" << std::defaultfloat << std::endl;
+			}
+			widthAreaLoggedFlags[channel - 1] = widthAreaFlags;
+			widthLoggedMm[channel - 1] = actuals.widthMm;
+			areaLoggedM2[channel - 1] = actuals.areaM2;
+			widthAreaLoggedMs[channel - 1] = now;
 		}
 
 		// every channel RC announced (0xF4 DDI != 0), with elements = 0 when none are matched, so RC can tell

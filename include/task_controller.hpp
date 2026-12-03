@@ -111,6 +111,18 @@ struct RateElement
 	bool pollActual = false; ///< The implement offers no time-interval or on-change trigger: request it every second
 	bool pollTotal = false; ///< As pollActual, for the total
 
+	// working width and area (RC_Isobus_Mode_Design.md § 12b), each on the element or its nearest parent
+	bool hasWidth = false; ///< DDI 67 is declared on the element or a parent
+	std::uint16_t widthElement = 0; ///< The element with DDI 67 Actual Working Width
+	std::int32_t widthValue = 0; ///< Last DDI 67, mm
+	std::uint32_t widthMs = 0; ///< When it arrived, 0 = never
+	bool pollWidth = false; ///< As pollActual, for DDI 67
+	bool hasArea = false; ///< DDI 116 is declared on the element or a parent
+	std::uint16_t areaElement = 0; ///< The element with DDI 116 Total Area
+	std::int32_t areaValue = 0; ///< Last DDI 116, m2
+	std::uint32_t areaMs = 0; ///< When it arrived, 0 = never
+	bool pollArea = false; ///< As pollActual, for DDI 116
+
 	// prescription control (step 3): each DDI on the element or its nearest parent that has it
 	bool has158 = false; ///< DDI 158 Prescription Control State is declared
 	std::uint16_t rxElement = 0; ///< The element that has 158
@@ -150,6 +162,8 @@ struct RateChannelActuals
 	std::uint8_t elements = 0; ///< Elements matched to the channel
 	std::uint8_t flags = 0; ///< bit 0 rate valid, bit 1 total valid, bits 2-3 158 as reported, bit 4 has 158, bit 5 no reply
 	std::uint8_t mode = 0; ///< 288 as the first element with it reports it, 0 = unknown / not present
+	std::int32_t widthMm = 0; ///< Working width of the channel's implements, mm (flags bit 6)
+	std::int32_t areaM2 = 0; ///< Area of the channel's implements, m2 (flags bit 7)
 };
 
 class ClientState
@@ -200,6 +214,14 @@ public:
 	void set_rate_element_channel(std::size_t index, std::uint8_t channel);
 	/// @brief Stores an actual rate or total the implement reported for one of the rate elements
 	void store_rate_value(std::uint16_t elementNumber, std::uint16_t ddi, std::int32_t value, std::uint32_t nowMs);
+	/// @brief A section's width from the DDOP, mm (for the width fallback)
+	void set_section_width_mm(std::uint8_t section, std::int32_t widthMm);
+	/// @brief The width of the sections reporting on, from the DDOP widths: the width when the implement has no DDI 67
+	std::int32_t get_active_section_width_mm() const;
+	/// @brief Adds width x speed x time to the implement's own area count (used when it has no DDI 116)
+	void add_fallback_area(std::int32_t widthMm, std::int32_t speedMmPerSecond, std::uint32_t nowMs);
+	/// @brief The area counted by add_fallback_area since the implement connected, m2
+	std::int32_t get_fallback_area_m2() const;
 
 private:
 	isobus::DeviceDescriptorObjectPool pool; ///< The device descriptor object pool (DDOP) for the TC
@@ -220,6 +242,9 @@ private:
 	bool usesPerElementControl = false; ///< Legacy mode: use per-element setpoint instead of condensed
 	std::uint16_t perElementSetpointDDI = 0; ///< The DDI to use for per-element setpoints (289 or 141), 0 if not applicable
 	std::vector<RateElement> rateElements; ///< Elements with a settable rate DDI (an element may appear more than once)
+	std::vector<std::int32_t> sectionWidthsMm; ///< Each section's DDOP width, mm, 0 = not given
+	double fallbackAreaM2 = 0.0; ///< Width x speed x time since the implement connected (no DDI 116)
+	std::uint32_t fallbackAreaMs = 0; ///< When the fallback area was last counted, 0 = never
 };
 
 // Create the task controller server object, this will handle all the ISOBUS communication for us
@@ -311,6 +336,9 @@ public:
 	/// the implement only sends on request.
 	std::vector<RateChannelActuals> get_rate_channel_actuals();
 
+	/// @brief The tractor's ground speed from AOG (PGN 242 DDI 397), mm/s, for the area of implements without DDI 116
+	void set_ground_speed_mm_s(std::int32_t speedMmPerSecond);
+
 private:
 	struct RateChannel
 	{
@@ -391,6 +419,11 @@ private:
 	std::vector<std::string> pendingRateAlerts; ///< Refused / no reply / fallback, for AOG's alarm hardware message. Guarded by clientsMutex
 	std::array<bool, MAX_RATE_CHANNELS> actualsReported{}; ///< Channel had elements at the last get_rate_channel_actuals. Guarded by clientsMutex
 	static constexpr std::uint32_t RATE_ACTUAL_FRESH_MS = 3000; ///< An element's actual or total older than this isn't used
+	std::int32_t groundSpeedMmPerSecond = 0; ///< From AOG (set_ground_speed_mm_s). Guarded by clientsMutex
+	std::array<std::uint8_t, MAX_RATE_CHANNELS> widthAreaLoggedFlags{}; ///< Flags bits 6-7 at the last width / area log line
+	std::array<std::int32_t, MAX_RATE_CHANNELS> widthLoggedMm{}; ///< Width at the last width / area log line
+	std::array<std::int32_t, MAX_RATE_CHANNELS> areaLoggedM2{}; ///< Area at the last width / area log line
+	std::array<std::uint32_t, MAX_RATE_CHANNELS> widthAreaLoggedMs{}; ///< When the last width / area log line was written
 
 	/// @brief Finds the element's actual rate DDI and a total, and asks the implement to send them. Caller must hold clientsMutex.
 	void subscribe_rate_actuals(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, RateElement &element);

@@ -1013,6 +1013,7 @@ void Application::setup_udp_connections()
 			else if (identifier == isobus::DataDescriptionIndex::ActualSpeed)
 			{
 				lastSpeedValue = value; // Store the full precision value
+				tcServer->set_ground_speed_mm_s(value); // area of implements without DDI 116 (§ 12b)
 				std::uint16_t speed = std::abs(value);
 				auto direction = value < 0 ? isobus::MachineDirection::Reverse : isobus::MachineDirection::Forward;
 				if (speedMessagesInterface)
@@ -1347,8 +1348,8 @@ bool Application::update()
 void Application::send_rate_actuals()
 {
 	// PGN 0xF5 to RateController, per announced channel (elements 0 when none match) and once after it loses them:
-	// [channel][actual DDI lo, hi][rate int32][total DDI lo, hi][total int32][elements][flags][288]
-	// flags: bit 0 rate valid, 1 total valid, 2-3 158 as reported, 4 has 158, 5 no reply
+	// [channel][actual DDI lo, hi][rate int32][total DDI lo, hi][total int32][elements][flags][288][width mm int32][area m2 int32]
+	// flags: bit 0 rate valid, 1 total valid, 2-3 158 as reported, 4 has 158, 5 no reply, 6 width valid, 7 area valid
 	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateControllerMs, RATE_CONTROLLER_TIMEOUT_MS))
 	{
 		// RateController has closed (or stopped announcing channels): stop sending to its old port. Its next
@@ -1361,7 +1362,7 @@ void Application::send_rate_actuals()
 		lastRateActualsMs = isobus::SystemTiming::get_timestamp_ms();
 		for (const auto &actuals : tcServer->get_rate_channel_actuals())
 		{
-			std::array<std::uint8_t, 16> payload = {
+			std::array<std::uint8_t, 24> payload = {
 				actuals.channel,
 				static_cast<std::uint8_t>(actuals.actualDdi & 0xFF),
 				static_cast<std::uint8_t>(actuals.actualDdi >> 8),
@@ -1377,7 +1378,15 @@ void Application::send_rate_actuals()
 				static_cast<std::uint8_t>((actuals.total >> 24) & 0xFF),
 				actuals.elements,
 				actuals.flags,
-				actuals.mode
+				actuals.mode,
+				static_cast<std::uint8_t>(actuals.widthMm & 0xFF),
+				static_cast<std::uint8_t>((actuals.widthMm >> 8) & 0xFF),
+				static_cast<std::uint8_t>((actuals.widthMm >> 16) & 0xFF),
+				static_cast<std::uint8_t>((actuals.widthMm >> 24) & 0xFF),
+				static_cast<std::uint8_t>(actuals.areaM2 & 0xFF),
+				static_cast<std::uint8_t>((actuals.areaM2 >> 8) & 0xFF),
+				static_cast<std::uint8_t>((actuals.areaM2 >> 16) & 0xFF),
+				static_cast<std::uint8_t>((actuals.areaM2 >> 24) & 0xFF)
 			};
 			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF5, payload);
 		}
