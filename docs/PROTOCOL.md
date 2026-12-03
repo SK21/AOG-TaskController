@@ -195,7 +195,7 @@ All PGNs sent **by the TC to AgIO/AgValonia** use source `0x80`.
 |---|---|---|---|---|
 | `0xDD` (221) | Hardware message | 2 + T | On event | `[duration, colour, text0, text1, ...]` — `T` = UTF-8 text bytes |
 | `0xF0` (240) | Section heartbeat / state | 2 + ⌈N/8⌉ | 100 ms | `[mode, num_sections, byte0, byte1, ...]` |
-| `0xF5` (245) | Rate channel actuals, to RateController | 24 | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
+| `0xF5` (245) | Rate channel actuals, to RateController | 28 | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
 | `0xF6` (246) | Implement list row, to RateController | 4 or 22 + texts | On change, and 2 s | See "Implement list" below. Sent to RateController's address, not broadcast |
 
 #### `0xF5` — Rate channel actuals
@@ -214,8 +214,9 @@ What the implement reports for each RateController rate channel (see `0xF4`), so
 | 15 | Prescription mode | DDI 288 as the first element with it reports it (1 TC rate, 2 manual, 3 peer, 4/5 max/min override); `0` = unknown or not present |
 | 16–19 | Working width | `int32`, mm: the width the channel's implements work with now (see below) |
 | 20–23 | Area | `int32`, m²: the area the channel's implements have worked (see below) |
+| 24–27 | Default rate | `int32`, raw in the setpoint DDI's unit (as bytes 3–6): the default rate (DDI 3 / 8 / 13) of the first element on the channel that declares one, i.e. what the implement applies when the channel hands back (158 = 0); on RateController's board this is the operator's VT base rate. `-1` = not known. A change on the implement reaches the TC only with its next DDOP upload |
 
-Older senders sent 16 bytes; a receiver should accept both.
+Older senders sent 16 or 24 bytes; a receiver should accept all three.
 
 **Width and area.** Per rate element the TC looks for DDI 67 Actual Working Width and DDI 116 Total Area, each on the element or the nearest parent element that has it (usually 67 on the boom, 116 on the bin or the device), and subscribes as for the total.
 - **Width:** each width element counted once, so two bins under one boom give one boom width and implements side by side add up. An implement without DDI 67: the DDOP widths (DDI 68) of its sections reporting on.

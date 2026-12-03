@@ -1999,6 +1999,12 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 					modeSeen = true;
 					actuals.mode = static_cast<std::uint8_t>(std::max<std::int32_t>(0, std::min<std::int32_t>(element.modeReported, 255)));
 				}
+				// the default rate (on our board the operator's VT base rate), from the first element that has one: what
+				// the implement applies when the channel hands back, so RateController can show it with VR off
+				if (element.hasDefault && actuals.defaultRate < 0)
+				{
+					actuals.defaultRate = std::max<std::int32_t>(0, element.defaultRate);
+				}
 
 				// values the implement only sends on request
 				if (element.pollActual)

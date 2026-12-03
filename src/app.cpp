@@ -1349,6 +1349,7 @@ void Application::send_rate_actuals()
 {
 	// PGN 0xF5 to RateController, per announced channel (elements 0 when none match) and once after it loses them:
 	// [channel][actual DDI lo, hi][rate int32][total DDI lo, hi][total int32][elements][flags][288][width mm int32][area m2 int32]
+	// [default rate int32, -1 = not known]
 	// flags: bit 0 rate valid, 1 total valid, 2-3 158 as reported, 4 has 158, 5 no reply, 6 width valid, 7 area valid
 	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateControllerMs, RATE_CONTROLLER_TIMEOUT_MS))
 	{
@@ -1362,7 +1363,7 @@ void Application::send_rate_actuals()
 		lastRateActualsMs = isobus::SystemTiming::get_timestamp_ms();
 		for (const auto &actuals : tcServer->get_rate_channel_actuals())
 		{
-			std::array<std::uint8_t, 24> payload = {
+			std::array<std::uint8_t, 28> payload = {
 				actuals.channel,
 				static_cast<std::uint8_t>(actuals.actualDdi & 0xFF),
 				static_cast<std::uint8_t>(actuals.actualDdi >> 8),
@@ -1386,7 +1387,11 @@ void Application::send_rate_actuals()
 				static_cast<std::uint8_t>(actuals.areaM2 & 0xFF),
 				static_cast<std::uint8_t>((actuals.areaM2 >> 8) & 0xFF),
 				static_cast<std::uint8_t>((actuals.areaM2 >> 16) & 0xFF),
-				static_cast<std::uint8_t>((actuals.areaM2 >> 24) & 0xFF)
+				static_cast<std::uint8_t>((actuals.areaM2 >> 24) & 0xFF),
+				static_cast<std::uint8_t>(actuals.defaultRate & 0xFF),
+				static_cast<std::uint8_t>((actuals.defaultRate >> 8) & 0xFF),
+				static_cast<std::uint8_t>((actuals.defaultRate >> 16) & 0xFF),
+				static_cast<std::uint8_t>((actuals.defaultRate >> 24) & 0xFF)
 			};
 			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF5, payload);
 		}

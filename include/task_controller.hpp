@@ -164,6 +164,7 @@ struct RateChannelActuals
 	std::uint8_t mode = 0; ///< 288 as the first element with it reports it, 0 = unknown / not present
 	std::int32_t widthMm = 0; ///< Working width of the channel's implements, mm (flags bit 6)
 	std::int32_t areaM2 = 0; ///< Area of the channel's implements, m2 (flags bit 7)
+	std::int32_t defaultRate = -1; ///< The first element's default rate (DDI 3 / 8 / 13: what it applies without the TC's rate), raw in the setpoint DDI's unit; -1 = not known
 };
 
 class ClientState
