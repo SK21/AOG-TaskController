@@ -1101,9 +1101,35 @@ void MyTCServer::request_measurement_commands()
 				if (find_owning_element_number(client.second.get_pool(), *processDataObject, elementNumber))
 				{
 					const std::string designator = element_designator(client.second.get_pool(), elementNumber);
-					client.second.add_rate_element({ processDataObject->get_ddi(), elementNumber, 0, designator });
+					RateElement rateElement{ processDataObject->get_ddi(), elementNumber, 0, designator };
+
+					// the setpoint's presentation (DVP), if declared: the implement's own unit for RateController
+					std::string dvpLog = "no DVP";
+					auto dvpObject = client.second.get_pool().get_object_by_id(processDataObject->get_device_value_presentation_object_id());
+					if (dvpObject && dvpObject->get_object_type() == isobus::task_controller_object::ObjectTypes::DeviceValuePresentation)
+					{
+						auto dvp = std::dynamic_pointer_cast<isobus::task_controller_object::DeviceValuePresentationObject>(dvpObject);
+						if (dvp)
+						{
+							std::string text = dvp->get_designator();
+							while (!text.empty() && (text.back() == ' ' || text.back() == '\0'))
+							{
+								text.pop_back();
+							}
+							if (text.size() > 32)
+							{
+								text.resize(32);
+							}
+							rateElement.dvpScale = dvp->get_scale();
+							rateElement.dvpText = text;
+							std::ostringstream dvpText;
+							dvpText << "DVP \"" << text << "\" x " << rateElement.dvpScale;
+							dvpLog = dvpText.str();
+						}
+					}
+					client.second.add_rate_element(rateElement);
 					log("Rate") << "Rate element " << elementNumber << " \"" << designator << "\": DDI " << processDataObject->get_ddi()
-					            << " (" << entry.to_string() << ")" << std::endl;
+					            << " (" << entry.to_string() << "), " << dvpLog << std::endl;
 				}
 			}
 			for (auto &element : client.second.get_rate_elements_mutable())
@@ -2004,6 +2030,12 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 				if (element.hasDefault && actuals.defaultRate < 0)
 				{
 					actuals.defaultRate = std::max<std::int32_t>(0, element.defaultRate);
+				}
+				// the rate's unit as the implement presents it (DVP), from the first element that declares one
+				if (actuals.dvpText.empty() && !element.dvpText.empty())
+				{
+					actuals.dvpScale = element.dvpScale;
+					actuals.dvpText = element.dvpText;
 				}
 
 				// values the implement only sends on request

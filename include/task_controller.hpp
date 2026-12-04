@@ -134,6 +134,10 @@ struct RateElement
 	std::int32_t defaultRate = 0; ///< In the rate DDI's unit
 	std::uint16_t defaultElement = 0; ///< The element of a default rate held as process data (requested), 0 = none or a property
 
+	// how the implement presents its rate (the setpoint's DVP), for RateController's units
+	float dvpScale = 0.0f; ///< Shown value = raw x this; 0 = no DVP
+	std::string dvpText; ///< The DVP's unit text (e.g. "US Gal/ac"), at most 32 characters; empty = no DVP
+
 	RxState rxState = RxState::Off;
 	std::int32_t rxReported = -1; ///< 158 as the implement last reported it, -1 = never
 	std::uint32_t rxReportedMs = 0; ///< When, 0 = never
@@ -165,6 +169,8 @@ struct RateChannelActuals
 	std::int32_t widthMm = 0; ///< Working width of the channel's implements, mm (flags bit 6)
 	std::int32_t areaM2 = 0; ///< Area of the channel's implements, m2 (flags bit 7)
 	std::int32_t defaultRate = -1; ///< The first element's default rate (DDI 3 / 8 / 13: what it applies without the TC's rate), raw in the setpoint DDI's unit; -1 = not known
+	float dvpScale = 0.0f; ///< The first element's rate DVP scale (shown = raw x scale), 0 = none
+	std::string dvpText; ///< Its unit text, at most 32 characters; empty = none
 };
 
 class ClientState

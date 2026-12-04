@@ -29,6 +29,7 @@
 #include "logging_utils.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <span>
@@ -415,6 +416,8 @@ void Application::setup_task_controller_server()
 	tcServer->set_task_totals_active(true); // TODO: make this dynamic based on status in AOG
 	// a RateControl board's master (Proprietary A), for AOG's auto button
 	isobus::CANNetworkManager::CANNetwork.add_any_control_function_parameter_group_number_callback(PROPRIETARY_A_PGN, on_proprietary_a, this);
+	// the VT's units (Language Command, broadcast), for RateController (0xF5 byte 28)
+	isobus::CANNetworkManager::CANNetwork.add_global_parameter_group_number_callback(static_cast<std::uint32_t>(isobus::CANLibParameterGroupNumber::LanguageCommand), on_language_command, this);
 	tcFunctionalities = std::make_unique<isobus::ControlFunctionFunctionalities>(tcCF);
 	tcFunctionalities->set_functionality_is_supported(
 	  isobus::ControlFunctionFunctionalities::Functionalities::TaskControllerBasicServer,
@@ -553,6 +556,40 @@ void Application::on_proprietary_a(const isobus::CANMessage &message, void *pare
 		{
 			app->implementMasterInbox.push_back(received);
 		}
+	}
+}
+
+// a VT's Language Command (NAME function 29 only: the TC's own reply and other CFs are ignored): byte 4 = mass,
+// volume, area, distance units
+void Application::on_language_command(const isobus::CANMessage &message, void *parent)
+{
+	auto *app = static_cast<Application *>(parent);
+	auto source = message.get_source_control_function();
+	if ((nullptr != app) && (nullptr != source) && (message.get_data_length() >= 8) &&
+	    (source->get_NAME().get_function_code() == static_cast<std::uint8_t>(isobus::NAME::Function::VirtualTerminal)))
+	{
+		app->vtUnits = message.get_uint8_at(4);
+	}
+}
+
+// log the VT's units on a change; while none are known, ask every 10 s (a VT started before AOG-TC sent its
+// Language Command already)
+void Application::update_vt_units()
+{
+	std::uint8_t units = vtUnits;
+	if (units != vtUnitsLogged)
+	{
+		vtUnitsLogged = units;
+		static const char *const Volume[] = { "L", "imp gal", "US gal", "-" };
+		static const char *const Mass[] = { "kg", "lb (imp)", "lb (US)", "-" };
+		log("Rate") << "VT units: area " << (((units >> 4) & 3) == 0 ? "ha" : (((units >> 4) & 3) == 1 ? "ac" : "-"))
+		            << ", volume " << Volume[(units >> 2) & 3] << ", mass " << Mass[units & 3] << " (0x" << std::hex
+		            << static_cast<int>(units) << std::dec << "), to RateController in 0xF5" << std::endl;
+	}
+	if ((0xFF == units) && tcCF && tcCF->get_address_valid() && isobus::SystemTiming::time_expired_ms(lastVtUnitsRequestMs, 10000))
+	{
+		lastVtUnitsRequestMs = isobus::SystemTiming::get_timestamp_ms();
+		isobus::ParameterGroupNumberRequestProtocol::request_parameter_group_number(static_cast<std::uint32_t>(isobus::CANLibParameterGroupNumber::LanguageCommand), tcCF, nullptr);
 	}
 }
 
@@ -1349,7 +1386,8 @@ void Application::send_rate_actuals()
 {
 	// PGN 0xF5 to RateController, per announced channel (elements 0 when none match) and once after it loses them:
 	// [channel][actual DDI lo, hi][rate int32][total DDI lo, hi][total int32][elements][flags][288][width mm int32][area m2 int32]
-	// [default rate int32, -1 = not known]
+	// [default rate int32, -1 = not known][VT units: Language Command byte 4, 0xFF = not known]
+	// [rate DVP scale float32, 0 = none][DVP text length n, 0-32][n text bytes]
 	// flags: bit 0 rate valid, 1 total valid, 2-3 158 as reported, 4 has 158, 5 no reply, 6 width valid, 7 area valid
 	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateControllerMs, RATE_CONTROLLER_TIMEOUT_MS))
 	{
@@ -1358,12 +1396,13 @@ void Application::send_rate_actuals()
 		log("Rate") << "RateController silent for " << RATE_CONTROLLER_TIMEOUT_MS / 1000 << " s, actuals (PGN 0xF5) stopped" << std::endl;
 		rateControllerEndpoint.reset();
 	}
+	update_vt_units();
 	if (rateControllerEndpoint && isobus::SystemTiming::time_expired_ms(lastRateActualsMs, 1000))
 	{
 		lastRateActualsMs = isobus::SystemTiming::get_timestamp_ms();
 		for (const auto &actuals : tcServer->get_rate_channel_actuals())
 		{
-			std::array<std::uint8_t, 28> payload = {
+			std::vector<std::uint8_t> payload = {
 				actuals.channel,
 				static_cast<std::uint8_t>(actuals.actualDdi & 0xFF),
 				static_cast<std::uint8_t>(actuals.actualDdi >> 8),
@@ -1391,8 +1430,20 @@ void Application::send_rate_actuals()
 				static_cast<std::uint8_t>(actuals.defaultRate & 0xFF),
 				static_cast<std::uint8_t>((actuals.defaultRate >> 8) & 0xFF),
 				static_cast<std::uint8_t>((actuals.defaultRate >> 16) & 0xFF),
-				static_cast<std::uint8_t>((actuals.defaultRate >> 24) & 0xFF)
+				static_cast<std::uint8_t>((actuals.defaultRate >> 24) & 0xFF),
+				vtUnits.load()
 			};
+			// the rate's unit as the implement presents it (DVP): RateController shows its units from it
+			std::uint32_t scaleBits = 0;
+			static_assert(sizeof(scaleBits) == sizeof(actuals.dvpScale), "float32");
+			std::memcpy(&scaleBits, &actuals.dvpScale, sizeof(scaleBits));
+			for (std::uint8_t i = 0; i < 4; i++)
+			{
+				payload.push_back(static_cast<std::uint8_t>((scaleBits >> (8 * i)) & 0xFF));
+			}
+			const std::size_t textLength = std::min<std::size_t>(actuals.dvpText.size(), 32);
+			payload.push_back(static_cast<std::uint8_t>(textLength));
+			payload.insert(payload.end(), actuals.dvpText.begin(), actuals.dvpText.begin() + static_cast<std::ptrdiff_t>(textLength));
 			udpConnections->send_to(*rateControllerEndpoint, 0x80, 0xF5, payload);
 		}
 	}
@@ -2602,6 +2653,7 @@ void Application::stop()
 		vtClient->terminate();
 	}
 	isobus::CANNetworkManager::CANNetwork.remove_any_control_function_parameter_group_number_callback(PROPRIETARY_A_PGN, on_proprietary_a, this);
+	isobus::CANNetworkManager::CANNetwork.remove_global_parameter_group_number_callback(static_cast<std::uint32_t>(isobus::CANLibParameterGroupNumber::LanguageCommand), on_language_command, this);
 	if (tcServer)
 	{
 		tcServer->terminate();
