@@ -941,7 +941,7 @@ void Application::setup_udp_connections()
 				}
 				else if (ddi == DDI_RX_STATE)
 				{
-					// [DDI 158][0 = VR off, 1 = ask again][channel]
+					// [DDI 158][0 = VR off, 1 = ask again, 2 = OffMap (RC value, not ISO 158)][channel]
 					tcServer->update_rate_rx_request(channel, value);
 				}
 			}
@@ -2349,6 +2349,7 @@ void Application::refresh_vt_assign_page()
 					now = "refused";
 					break;
 				case RxState::Fallback:
+				case RxState::Default:
 					now = "default";
 					break;
 				default:

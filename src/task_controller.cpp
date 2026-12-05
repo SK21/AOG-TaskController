@@ -1297,22 +1297,71 @@ std::string MyTCServer::rate_element_text(const RateElement &element)
 	return "Element " + std::to_string(element.elementNumber) + " \"" + element.designator + "\"";
 }
 
+std::string MyTCServer::rate_element_to_default(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState)
+{
+	constexpr std::uint16_t DDI_RX_SOURCE = 287;
+	std::string how;
+	// ISO (Rx_HandBack_vs_OffMap_Design.md § 6): 158 stays 1, 287 = 2 labels the setpoint, the implement applies it.
+	// Shares (later): the default x the module's share, so a 0% module gets 287 = 2 and 0.
+	if (element.hasDefault)
+	{
+		how = "default rate " + std::to_string(element.defaultRate);
+		element.rxState = newState;
+		element.noReply = false;
+		element.rxTries = 0;
+		element.rxWanted = 1;
+		if (newState == RxState::Default)
+		{
+			send_rx_command(client, element, nullptr); // 287, 158 = 1 (on again after VR off), the rate; confirmed
+		}
+		else
+		{
+			// RC lost (D1): no 158 command, as before
+			element.rxConfirming = false;
+			if (element.has287)
+			{
+				send_set_value(client, DDI_RX_SOURCE, element.sourceElement, 2); // 2 = Prescription Default
+			}
+			send_set_value(client, element.ddi, element.elementNumber, element.defaultRate);
+		}
+	}
+	else if (element.has158)
+	{
+		hand_back_rate_element(client, element, (newState == RxState::Default) ? RxState::Off : newState);
+		how = "handed back (158 = 0)";
+	}
+	else
+	{
+		element.rxState = newState;
+		element.rxConfirming = false;
+		send_set_value(client, element.ddi, element.elementNumber, 0);
+		how = "stopped (0)";
+	}
+	return how;
+}
+
 void MyTCServer::send_rx_command(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, const RateChannel *rate)
 {
 	constexpr std::uint16_t DDI_RX_STATE = 158; // Prescription Control State
 	constexpr std::uint16_t DDI_RX_SOURCE = 287; // Setpoint Prescription Mode
 	if (element.rxWanted == 1)
 	{
-		// ON in this order (step 3 § 5): 287 = 1 (TC rate), 158 = 1, then the setpoint straight after, without waiting
+		// ON in this order (step 3 § 5): 287 = 1 (TC rate), 158 = 1, then the setpoint straight after, without waiting.
+		// DEFAULT (RC's OffMap): 287 = 2 (Prescription Default) and the default rate instead.
+		const bool onDefault = element.rxState == RxState::Default;
 		if (element.has287)
 		{
-			send_set_value(client, DDI_RX_SOURCE, element.sourceElement, 1);
+			send_set_value(client, DDI_RX_SOURCE, element.sourceElement, onDefault ? 2 : 1);
 		}
 		if (element.has158)
 		{
 			send_set_value(client, DDI_RX_STATE, element.rxElement, 1);
 		}
-		if (rate && rate->ddi == element.ddi && rate->lastReceivedMs != 0)
+		if (onDefault)
+		{
+			send_set_value(client, element.ddi, element.elementNumber, element.defaultRate);
+		}
+		else if (rate && rate->ddi == element.ddi && rate->lastReceivedMs != 0)
 		{
 			send_set_value(client, element.ddi, element.elementNumber, rate->value);
 		}
@@ -1417,8 +1466,16 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 
 		if (element.defaultElement != 0 && element.defaultElement == elementNumber && ddi == element.ddi + 2) // 1 -> 3, 6 -> 8, 11 -> 13
 		{
+			// live default (Rx_HandBack_vs_OffMap_Design.md § 7.2): an element on its default rate (DEFAULT, FALLBACK) gets the
+			// new one at once; only this element, so another product's setpoint never moves
+			const bool changed = !element.hasDefault || element.defaultRate != value;
 			element.hasDefault = true;
 			element.defaultRate = value;
+			if (changed && (element.rxState == RxState::Default || element.rxState == RxState::Fallback))
+			{
+				log("Rate") << rate_element_text(element) << ": default rate now " << value << ", sent" << std::endl;
+				send_set_value(client, element.ddi, element.elementNumber, value);
+			}
 		}
 
 		if (ddi != DDI_RX_STATE || !element.has158 || element.rxElement != elementNumber)
@@ -1447,7 +1504,12 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 				// the implement or its operator turned prescription control back on: while RC's VR is on, follow RC's
 				// setpoints again, starting with the current one (setpoints only go to STARTING / ACTIVE elements)
 				const RateChannel &rate = rateChannels[element.channel - 1];
-				if (rate.vrOn && !rate.lost)
+				if (rate.vrOn && !rate.lost && rate.offMap)
+				{
+					log("Rate") << rate_element_text(element) << ": implement turned prescription control on, off the map" << std::endl;
+					rate_element_to_default(client, element, RxState::Default);
+				}
+				else if (rate.vrOn && !rate.lost)
 				{
 					element.rxState = RxState::Active;
 					element.rxWanted = 1;
@@ -1460,10 +1522,10 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 				}
 			}
 		}
-		else if (element.rxState == RxState::Starting || element.rxState == RxState::Active)
+		else if (element.rxState == RxState::Starting || element.rxState == RxState::Active || element.rxState == RxState::Default)
 		{
 			// 0, 2 or 3 (not installed): the implement or its operator chose this. Never asked again by itself.
-			const bool wasActive = element.rxState == RxState::Active;
+			const bool wasActive = element.rxState != RxState::Starting;
 			element.rxState = RxState::Refused;
 			const std::string what = (value == 2) ? "reports a prescription control error" :
 			  (value == 3) ? "reports prescription control not installed" :
@@ -1555,6 +1617,7 @@ void MyTCServer::find_rx_ddis(std::shared_ptr<isobus::ControlFunction> client, C
 				{
 					element.defaultElement = number;
 					send_request_value(client, defaultDdi, number);
+					onChange(*processData, number); // live: a VT base-rate edit arrives without a DDOP re-upload (§ 7.2)
 				}
 			}
 		}
@@ -1593,6 +1656,7 @@ void MyTCServer::update_rate_rx_request(std::uint8_t channel, std::int32_t value
 		}
 		rate.vrOn = false;
 		rate.vrOffLogged = true;
+		rate.offMap = false;
 		for (auto &client : clients)
 		{
 			for (auto &element : client.second.get_rate_elements_mutable())
@@ -1616,7 +1680,38 @@ void MyTCServer::update_rate_rx_request(std::uint8_t channel, std::int32_t value
 			{
 				if (element.channel == channel && (element.rxState == RxState::Refused || element.noReply))
 				{
-					start_rate_element(client.first, element, rate);
+					if (rate.offMap)
+					{
+						rate_element_to_default(client.first, element, RxState::Default); // off the map: not the last zone rate
+					}
+					else
+					{
+						start_rate_element(client.first, element, rate);
+					}
+				}
+			}
+		}
+	}
+	else if (value == 2)
+	{
+		// RC's OffMap (Rx_HandBack_vs_OffMap_Design.md § 7.2; an RC value, not ISO 158 = 2): 158 stays 1, each element on its
+		// default rate (287 = 2). Not a hand-back, so the implement shows no fault. Sent every
+		// second; only the first acts. REFUSED stays until "Ask again".
+		if (!rate.offMap)
+		{
+			log("Rate") << "Channel " << int(channel) << ": off the map, elements on their default rate (RC OffMap; ISO 158 stays 1, 287 = 2)" << std::endl;
+			rate.offMap = true;
+			rate.vrOn = true;
+			rate.vrOffLogged = false;
+			for (auto &client : clients)
+			{
+				for (auto &element : client.second.get_rate_elements_mutable())
+				{
+					if (element.channel == channel && element.rxState != RxState::Refused && element.rxState != RxState::Default)
+					{
+						const std::string how = rate_element_to_default(client.first, element, RxState::Default);
+						log("Rate") << rate_element_text(element) << ": off the map, " << how << std::endl;
+					}
 				}
 			}
 		}
@@ -1657,6 +1752,11 @@ void MyTCServer::update_rate_setpoint(std::uint8_t channel, std::uint16_t ddi, s
 	{
 		log("Rate") << "Channel " << int(channel) << ": VR on, RateController's rate" << std::endl;
 	}
+	if (rate.offMap)
+	{
+		log("Rate") << "Channel " << int(channel) << ": on the map again, RateController's rate" << std::endl;
+		rate.offMap = false;
+	}
 	const bool typeChanged = !rate.infoReceived && rate.ddi != ddi; // without channel info the setpoints give the type
 	rate.ddi = ddi;
 	rate.value = value;
@@ -1677,13 +1777,14 @@ void MyTCServer::update_rate_setpoint(std::uint8_t channel, std::uint16_t ddi, s
 		rate.lastSentMs = now;
 	}
 
-	// OFF (VR was off, or a new implement / DDOP) and FALLBACK start a fresh request; REFUSED waits for "Ask again"
+	// OFF (VR was off, or a new implement / DDOP), FALLBACK and DEFAULT (back on the map: 287 = 1 again) start a fresh
+	// request; REFUSED waits for "Ask again"
 	for (auto &client : clients)
 	{
 		for (auto &element : client.second.get_rate_elements_mutable())
 		{
 			if (element.channel == channel && element.ddi == ddi &&
-			    (element.rxState == RxState::Off || element.rxState == RxState::Fallback))
+			    (element.rxState == RxState::Off || element.rxState == RxState::Fallback || element.rxState == RxState::Default))
 			{
 				start_rate_element(client.first, element, rate);
 			}
@@ -1720,10 +1821,11 @@ void MyTCServer::update_rate_setpoints()
 		if (isobus::SystemTiming::time_expired_ms(rate.lastRcMs, RATE_TIMEOUT_MS))
 		{
 			// FALLBACK (step 3 D1): nothing from RC (no setpoint, no 158 = 0). Per element on RC's rate: its default
-			// rate with 287 = 2 if the DDOP has one, else hand back (158 = 0); without either, 0 (stop). OFF and
-			// REFUSED stay as they are.
+			// rate with 287 = 2 if the DDOP has one, else hand back (158 = 0); without either, 0 (stop)
+			// (rate_element_to_default). OFF, REFUSED and DEFAULT (already on the default rate) stay as they are.
 			log("Rate") << "Channel " << int(channel) << ": nothing from RateController for " << RATE_TIMEOUT_MS / 1000 << " s, fallback" << std::endl;
 			rate.lost = true;
+			rate.offMap = false; // RC's next OffMap acts again
 			bool alerted = false;
 			for (auto &client : clients)
 			{
@@ -1734,30 +1836,7 @@ void MyTCServer::update_rate_setpoints()
 						continue;
 					}
 
-					std::string how;
-					if (element.hasDefault)
-					{
-						constexpr std::uint16_t DDI_RX_SOURCE = 287;
-						element.rxState = RxState::Fallback;
-						element.rxConfirming = false;
-						if (element.has287)
-						{
-							send_set_value(client.first, DDI_RX_SOURCE, element.sourceElement, 2); // 2 = default rate
-						}
-						send_set_value(client.first, element.ddi, element.elementNumber, element.defaultRate);
-						how = "default rate " + std::to_string(element.defaultRate);
-					}
-					else if (element.has158)
-					{
-						hand_back_rate_element(client.first, element, RxState::Fallback);
-						how = "handed back (158 = 0)";
-					}
-					else
-					{
-						element.rxState = RxState::Fallback;
-						send_set_value(client.first, element.ddi, element.elementNumber, 0);
-						how = "stopped (0)";
-					}
+					const std::string how = rate_element_to_default(client.first, element, RxState::Fallback);
 					log("Rate") << rate_element_text(element) << ": fallback, " << how << std::endl;
 					pendingRateAlerts.push_back(element.designator + ": RC lost, " + how);
 					alerted = true;

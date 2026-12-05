@@ -41,7 +41,8 @@ enum class RxState : std::uint8_t
 	Starting = 1, ///< 287 = 1, 158 = 1 and the setpoint sent; waiting for the implement to report 158 = 1
 	Active = 2, ///< The implement takes RC's rate (158 = 1, or the element has no 158)
 	Refused = 3, ///< The implement turned 158 off, refused it, reports an error, or never replied; only "Ask again" restarts it
-	Fallback = 4 ///< Nothing from RC for RATE_TIMEOUT_MS: its default rate (287 = 2), else handed back (158 = 0)
+	Fallback = 4, ///< Nothing from RC for RATE_TIMEOUT_MS: its default rate (287 = 2), else handed back (158 = 0)
+	Default = 5 ///< RC's OffMap command (0xF2 [158][2], an RC value, not ISO 158 = 2): 158 kept at 1, the live default rate with 287 = 2 (Rx_HandBack_vs_OffMap_Design.md § 7.2)
 };
 
 /// @brief How a rate element picks its rate source (the operator's choice on the VT rate source page)
@@ -316,7 +317,9 @@ public:
 	void update_rate_setpoints();
 
 	/// @brief RateController's prescription request for a channel (PGN 0xF2 with DDI 158): 0 = VR off, hand the channel's
-	/// elements back to their own rate; 1 = "Ask again", a fresh request for elements that refused or didn't reply
+	/// elements back to their own rate; 1 = "Ask again", a fresh request for elements that refused or didn't reply;
+	/// 2 = OffMap (an RC command value, not ISO 158 = 2): the elements keep prescription control (158 = 1) on their
+	/// default rate with 287 = 2 (DEFAULT)
 	void update_rate_rx_request(std::uint8_t channel, std::int32_t value);
 
 	/// @brief Returns (and clears) rate alarms since the last call (refused, no reply, fallback), for AOG's hardware message
@@ -356,6 +359,7 @@ private:
 		bool lost = false; ///< Nothing from RC for RATE_TIMEOUT_MS: elements in fallback; waits for RC
 		bool vrOn = false; ///< RC sends setpoints (VR on); false after its DDI 158 = 0 (VR off)
 		bool vrOffLogged = false; ///< "VR off" logged once: RC started with VR off sends no setpoint, only 158 = 0 every second
+		bool offMap = false; ///< RC's last word was OffMap (0xF2 [158][2]); it repeats every second, only the first acts
 		std::uint32_t lastRcMs = 0; ///< When RC last sent anything for the channel (setpoint or DDI 158), 0 = never
 		bool infoReceived = false; ///< Channel info (PGN 0xF4) has arrived at least once
 		std::uint16_t infoDdi = 0; ///< The channel's type from its info, 0 = not in use
@@ -385,7 +389,11 @@ private:
 	/// @brief Hand back to the implement's own rate: 158 = 0 (confirmed), no 0 setpoint; without 158, 0 (stop).
 	/// Caller must hold clientsMutex.
 	void hand_back_rate_element(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState);
-	/// @brief Sends element.rxWanted (with 287 and the setpoint for ON) and starts the confirm timer
+	/// @brief RC's OffMap (newState DEFAULT) or RC lost (FALLBACK): the element's default rate with 287 = 2 (158 stays 1;
+	/// re-sent when the implement reports a new default, on_rx_value); without a default rate handed back (158 = 0),
+	/// without 158 either 0. Returns what was done, for the log. Caller must hold clientsMutex.
+	std::string rate_element_to_default(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState);
+	/// @brief Sends element.rxWanted (with 287 and the setpoint for ON; DEFAULT: 287 = 2 and the default rate) and starts the confirm timer
 	void send_rx_command(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, const RateChannel *rate);
 	/// @brief Confirms 158 after a command: request after RX_CONFIRM_MS, resend after another, "no reply" after RX_TRIES
 	void update_rx_confirm(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, std::uint32_t now);

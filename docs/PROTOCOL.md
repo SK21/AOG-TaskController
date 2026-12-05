@@ -136,24 +136,25 @@ Wraps a single ISO 11783 DDI/value pair. The TC currently dispatches on these DD
 | `597` | Total distance (mm) | Stored and displayed on the VT Status page. If TECU is enabled, also populated into Speed Messages distance fields. |
 | Guidance line deviation | XTE (mm) | Converted to metres. Broadcast as NMEA2000 XTE (PGN 0x1F903) at 1 Hz. |
 | `1`, `6`, `11` | Setpoint volume (mm³/m²), mass (mg/m²) or count (/m²) per area application rate | Rate setpoint for a rate channel (see below). Not counted as AOG traffic. |
-| `158` | Prescription control state | RateController's prescription request for a rate channel (see below): `0` = VR off, `1` = ask again. Not counted as AOG traffic. |
+| `158` | Prescription control state | RateController's prescription request for a rate channel (see below): `0` = VR off, `1` = ask again, `2` = OffMap (an RC value, never an ISO 158 value). Not counted as AOG traffic. |
 
 **Rate setpoints (DDI 1/6/11).** Sent by RateController (source `0x70`; DDI 1/6/11 and 158 from any other source are ignored) while its VR (Rx) button is on, one message per product, every 1 s and on change, in the DDI's ISO unit (e.g. 1 L/ha = 100 mm³/m² = DDI 1 value `10000` at 0.01 mm³/m² per bit). An optional 7th byte is the **rate channel**, `1`–`5` (RateController's product + 1); without it, channel 1. Other channel numbers are ignored.
 
-- When a DDOP is activated, the TC lists every element with a settable DDI 1, 6 or 11 (log tag `[Rate]`) and matches each to a channel (see "Rate channel info"). For each it also finds DDI 158 (prescription control state), 287 (setpoint prescription mode, settable) and 288 (actual prescription mode) on the element or its nearest parent, and the default rate (DDI 3 / 8 / 13, a property, or process data the TC asks for). 158 and 288 are asked for on change.
+- When a DDOP is activated, the TC lists every element with a settable DDI 1, 6 or 11 (log tag `[Rate]`) and matches each to a channel (see "Rate channel info"). For each it also finds DDI 158 (prescription control state), 287 (setpoint prescription mode, settable) and 288 (actual prescription mode) on the element or its nearest parent, and the default rate (DDI 3 / 8 / 13, a property, or process data the TC asks for and then on change). 158, 288 and a process-data default rate are asked for on change; a new default rate is sent at once to that element only while it is on its default rate (DEFAULT, FALLBACK).
 - A setpoint goes only to elements on the channel's DDI that take RateController's rate (STARTING or ACTIVE below), when it changes and then every 1 s. Negative values are sent as 0.
 
-**Prescription request (DDI 158).** `[0x9E, 0x00][int32 0 or 1][channel]`. RateController sends `0` every 1 s per product while VR is off (only a change acts), and `1` once for "Ask again".
+**Prescription request (DDI 158).** `[0x9E, 0x00][int32 0, 1 or 2][channel]`. RateController sends `0` every 1 s per product while VR is off (only a change acts), `1` once for "Ask again", and `2` (**OffMap**) every 1 s while VR is on and the product is off the map (no zone; only the first acts). `0` is a real hand-back: 158 = 0 to the implement, which runs its own rate (normal under ISO, not a fault). **OffMap is a RateController command value only: it is never sent as, or to be read as, ISO DDI 158 = 2 (error).** The TC keeps 158 = 1 and sends 287 = 2 (Prescription Default) with the element's default rate as the setpoint; the implement applies it and reports 288 = 1.
 
 **Channel states, per element:**
 
 | State | How it gets there | What the TC does |
 |---|---|---|
 | OFF | Start; RC sends 158 = 0 (VR off); the element leaves its channel | 158 = 0 (confirmed); no 0 setpoint, so the implement uses its own rate. An element without 158 is sent 0 (stop) instead |
-| STARTING | A setpoint arrives for an element that is OFF or in FALLBACK; a new implement / DDOP; "Ask again" | 287 = 1 (if settable), 158 = 1, then the setpoint straight after; confirm |
+| STARTING | A setpoint arrives for an element that is OFF, in FALLBACK or DEFAULT; a new implement / DDOP; "Ask again" | 287 = 1 (if settable), 158 = 1, then the setpoint straight after; confirm |
 | ACTIVE | The implement reports 158 = 1. An element without 158 is ACTIVE at once | Setpoints as above |
 | REFUSED | The implement reports 158 = 0, 2 or 3 (not installed) while STARTING or ACTIVE, or never replies | Setpoints stop. Logged (`[Rate] Element 20 "Rate 1": implement turned prescription control off`) and shown as an alarm hardware message. **Never asked again by the TC**; only RateController's "Ask again" restarts it |
 | FALLBACK | Nothing from RateController for the channel for 3 s (no setpoint, no 158) while STARTING or ACTIVE | With a default rate: 287 = 2 and the default rate. Without: 158 = 0 (hand back). Without either: 0. Alarm hardware message. The next setpoint starts it again |
+| DEFAULT | RC sends OffMap for an element that isn't REFUSED | 287 = 2 (if settable), 158 = 1, the default rate (re-sent when the implement reports a new one); confirm. Without a default rate: 158 = 0 (OFF); without 158 either: 0. The next setpoint (back on the map) starts it again with 287 = 1. A refusal while DEFAULT makes it REFUSED |
 
 **Confirming 158.** A lost command changes nothing, so the implement would report nothing. 1.25 s after each 158 command without the new state reported (ISO 11783-3 5.12.2 / 6.8), the TC requests 158; if that gets no reply within 1.25 s, it resends the command (for ON: 287, 158 and the setpoint). After 3 commands without a reply the element is REFUSED (for ON) with **no reply** set (`0xF5` flags bit 5), logged `no reply to prescription control state`. For OFF the TC stops anyway. Any reply answers ON (a refusal is an answer); OFF is answered by 0 or 3 (not installed). "No reply" clears when the element reports 158 or a new request starts.
 
