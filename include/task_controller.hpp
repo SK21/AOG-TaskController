@@ -77,6 +77,8 @@ struct RateAssignmentRow
 	std::uint8_t autoCandidates = 0; ///< In-use sources of its type (Auto picks one only when this is 1)
 	RxState rxState = RxState::Off;
 	bool applying = false; ///< Its implement has a section or work state on: assignments are locked (D3)
+	std::uint8_t share = 100; ///< Its % of the source's rate (Products_Sections_Modules_Design.md § 3)
+	bool notInstalled = false; ///< The implement last reported 158 = 3 (on our board: the product disabled on its VT)
 };
 
 /// @brief Everything the rate source page needs, copied under the clients lock
@@ -154,6 +156,10 @@ struct RateElement
 	// rate source assignment (VT rate source page), stored per implement in <NAME>/rate_assignments.json
 	RateAssignMode assignMode = RateAssignMode::Auto;
 	std::uint8_t assignSource = 0; ///< The chosen source when assignMode is Source
+	/// Its % of the channel's rate, 0-100 (Products_Sections_Modules_Design.md § 3): every setpoint and default sent to
+	/// it is x share. Below 100 it is never handed back (158 = 0, its own full VT rate): it goes to default x share instead.
+	/// Back to 100 on any change of source.
+	std::uint8_t share = 100;
 };
 
 /// @brief What one rate channel's elements report, for RateController (PGN 0xF5)
@@ -337,9 +343,13 @@ public:
 	/// @brief The rate sources and every implement's rate elements, for the VT rate source page
 	RateAssignmentSnapshot get_rate_assignments();
 
-	/// @brief The operator's rate source choice for one element (VT rate source page). Refused while the
-	/// implement is applying (D3). Saved to the implement's rate_assignments.json and re-matched at once.
-	RateAssignResult set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source);
+	/// @brief The operator's rate source choice for one element (VT rate source page or RateController's 0xF7). A change
+	/// of source is refused while the implement is applying (D3) and sets the share back to 100 unless one is given; a
+	/// change of share alone is allowed while applying and sent at once. Saved to the implement's rate_assignments.json
+	/// and re-matched at once.
+	/// @param share 0-100, SHARE_KEEP = unchanged (100 after a change of source)
+	RateAssignResult set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source, std::uint8_t share = SHARE_KEEP);
+	static constexpr std::uint8_t SHARE_KEEP = 0xFF;
 
 	/// @brief Each channel's actual rate and total from its elements, for PGN 0xF5. Includes, once, a channel
 	/// that just lost its elements (elements 0, flags 0). Call about once a second; also requests totals that
@@ -393,6 +403,10 @@ private:
 	/// re-sent when the implement reports a new default, on_rx_value); without a default rate handed back (158 = 0),
 	/// without 158 either 0. Returns what was done, for the log. Caller must hold clientsMutex.
 	std::string rate_element_to_default(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState);
+	/// @brief value x the element's share (Products_Sections_Modules_Design.md § 3)
+	static std::int32_t share_of(std::int32_t value, const RateElement &element);
+	/// @brief A share change (0xF7 / VT): the element's current rate or default again, x the new share. Caller must hold clientsMutex.
+	void apply_share(std::shared_ptr<isobus::ControlFunction> client, RateElement &element);
 	/// @brief Sends element.rxWanted (with 287 and the setpoint for ON; DEFAULT: 287 = 2 and the default rate) and starts the confirm timer
 	void send_rx_command(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, const RateChannel *rate);
 	/// @brief Confirms 158 after a command: request after RX_CONFIRM_MS, resend after another, "no reply" after RX_TRIES

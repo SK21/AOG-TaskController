@@ -94,7 +94,7 @@ All PGNs sent **by AgIO/AgValonia to the TC** use source `0x7F`, except `0xD6` (
 | `0xF1` (241) | Section control mode | 1 | `[mode]` where `1` = enabled, `0` = disabled |
 | `0xF2` (242) | Process data | 6 or 7 | `[DDI_lo, DDI_hi, val0, val1, val2, val3]` — DDI is little-endian `uint16`; value is little-endian `int32`. Rate setpoints add `[channel]` (see below) |
 | `0xF4` (244) | Rate channel info | 3 + name | `[channel, DDI_lo, DDI_hi, name...]` — from RateController (source `0x70`); see "Rate channel info" below |
-| `0xF7` (247) | Set an element's rate source | 14 | `[NAME u64, element, DDI, mode, source]` — from RateController (source `0x70`); see below |
+| `0xF7` (247) | Set an element's rate source | 14 or 15 | `[NAME u64, element, DDI, mode, source, share]` — from RateController (source `0x70`); see below |
 
 #### `0xC9` — Subnet detection
 
@@ -142,6 +142,7 @@ Wraps a single ISO 11783 DDI/value pair. The TC currently dispatches on these DD
 
 - When a DDOP is activated, the TC lists every element with a settable DDI 1, 6 or 11 (log tag `[Rate]`) and matches each to a channel (see "Rate channel info"). For each it also finds DDI 158 (prescription control state), 287 (setpoint prescription mode, settable) and 288 (actual prescription mode) on the element or its nearest parent, and the default rate (DDI 3 / 8 / 13, a property, or process data the TC asks for and then on change). 158, 288 and a process-data default rate are asked for on change; a new default rate is sent at once to that element only while it is on its default rate (DEFAULT, FALLBACK).
 - A setpoint goes only to elements on the channel's DDI that take RateController's rate (STARTING or ACTIVE below), when it changes and then every 1 s. Negative values are sent as 0.
+- **Shares.** Each element has a share, 0–100 % (default 100, set with `0xF7`). Every setpoint and every default rate the TC sends to an element is × its share. Several modules on one product either work **side by side** (every share 100) or **on the same strip** (shares add up to 100, e.g. 60 + 40, or 100 + 0 for a standby tank); RateController checks that. **An element below 100 % is never handed back** (158 = 0): its own rate is the product's full rate, so a 0 % standby tank would start and a split would double. Wherever the table below hands back (VR off, leaving its channel, no default rate), it goes to DEFAULT with its default × share instead, and an element with a stored share below 100 % and no RateController rate (RateController not running, or not announcing its channel yet) goes to DEFAULT as soon as its DDOP is activated. Without a default rate it gets 287 = 2 and 0.
 
 **Prescription request (DDI 158).** `[0x9E, 0x00][int32 0, 1 or 2][channel]`. RateController sends `0` every 1 s per product while VR is off (only a change acts), `1` once for "Ask again", and `2` (**OffMap**) every 1 s while VR is on and the product is off the map (no zone; only the first acts). `0` is a real hand-back: 158 = 0 to the implement, which runs its own rate (normal under ISO, not a fault). **OffMap is a RateController command value only: it is never sent as, or to be read as, ISO DDI 158 = 2 (error).** The TC keeps 158 = 1 and sends 287 = 2 (Prescription Default) with the element's default rate as the setpoint; the implement applies it and reports 288 = 1.
 
@@ -178,7 +179,7 @@ Matching runs when a DDOP is activated and whenever a channel's type changes. An
 
 #### `0xF7` — Set an element's rate source
 
-Sent by RateController (source `0x70`) to put an implement's rate element on one of its channels, the same choice as on the VT rate source page (stored in the implement's `rate_assignments.json`). There is no reply: the result shows in the next `0xF6` row, which is sent at once when it changed. Refused while the implement is applying (a section or its work state on); every request is logged (`[Rate] RateController: element 20 (DDI 1) of <NAME> -> Source 1: done`).
+Sent by RateController (source `0x70`) to put an implement's rate element on one of its channels, the same choice as on the VT rate source page (stored in the implement's `rate_assignments.json`, with its share when not 100). There is no reply: the result shows in the next `0xF6` row, which is sent at once when it changed. A change of source is refused while the implement is applying (a section or its work state on) and sets the share back to 100 unless byte 14 gives one; **a change of share alone is allowed while applying** and sent to the element at once. Every request is logged (`[Rate] RateController: element 20 (DDI 1) of <NAME> -> Source 1, share 60%: done`).
 
 | Byte | Field | Notes |
 |---|---|---|
@@ -187,6 +188,7 @@ Sent by RateController (source `0x70`) to put an implement's rate element on one
 | 10–11 | Rate DDI | `1`, `6` or `11` |
 | 12 | Mode | `0` Auto, `1` Source, `2` None; others ignored |
 | 13 | Source | Channel `1`–`5` for Source, else `0` |
+| 14 | Share | Optional. `0`–`100` %, for Source only; `0xFF` or absent = keep (100 after a change of source); Auto and None are always 100 |
 
 ### 2.6 PGNs outbound (TC → client)
 
@@ -197,7 +199,7 @@ All PGNs sent **by the TC to AgIO/AgValonia** use source `0x80`.
 | `0xDD` (221) | Hardware message | 2 + T | On event | `[duration, colour, text0, text1, ...]` — `T` = UTF-8 text bytes |
 | `0xF0` (240) | Section heartbeat / state | 2 + ⌈N/8⌉ | 100 ms | `[mode, num_sections, byte0, byte1, ...]` |
 | `0xF5` (245) | Rate channel actuals, to RateController | 34 + n | 1 s per channel | See "Rate channel actuals" below. Sent to RateController's address, not broadcast |
-| `0xF6` (246) | Implement list row, to RateController | 4 or 22 + texts | On change, and 2 s | See "Implement list" below. Sent to RateController's address, not broadcast |
+| `0xF6` (246) | Implement list row, to RateController | 4 or 23 + texts | On change, and 2 s | See "Implement list" below. Sent to RateController's address, not broadcast |
 
 #### `0xF5` — Rate channel actuals
 
@@ -207,7 +209,7 @@ What the implement reports for each RateController rate channel (see `0xF4`), so
 |---|---|---|
 | 0 | Channel | `1`–`5` |
 | 1–2 | Actual rate DDI | `2` volume, `7` mass, `12` count per area (the setpoint DDI + 1) |
-| 3–6 | Rate | `int32`, raw in that DDI's unit: mean of the channel's elements that reported in the last 3 s |
+| 3–6 | Rate | `int32`, raw in that DDI's unit, from the channel's elements that reported in the last 3 s: side by side the mean weighted by each element's width (plain mean when no width is known), on the same strip their sum (see "Shares" under `0xF2`) |
 | 7–8 | Total DDI | `351` (mL), `352` (g) or `82` (count); `0` = no total |
 | 9–12 | Total | `int32`: sum of the elements' application totals in that unit (a total on a shared parent element counted once; DDI 80 (L) and 81 (kg) are converted to mL and g) |
 | 13 | Elements | Elements matched to the channel |
@@ -228,6 +230,7 @@ Older senders sent 16, 24, 28 or 29 bytes; a receiver should accept all of them 
 **Width and area.** Per rate element the TC looks for DDI 67 Actual Working Width and DDI 116 Total Area, each on the element or the nearest parent element that has it (usually 67 on the boom, 116 on the bin or the device), and subscribes as for the total.
 - **Width:** each width element counted once, so two bins under one boom give one boom width and implements side by side add up. An implement without DDI 67: the DDOP widths (DDI 68) of its sections reporting on.
 - **Area:** per implement the largest of its elements' areas (its bins work the same ground), added up over implements. An implement without DDI 116: the TC counts width × the tractor's speed (from AOG, PGN 242 DDI 397) × time, from 0 when the implement connects.
+- **Same strip** (any element on the channel below 100 %, see "Shares" under `0xF2`): one width, the largest element's, and one area, the largest. The totals add up either way.
 - Both are states, not rates: valid from the first value while the implement stays connected (bits 6–7 set whenever the channel has elements).
 - **A drop in the area is a reset** (e.g. the operator reset the implement's area, or a fallback count restarted on reconnect): a receiver adds up the increases between frames and ignores a drop.
 - Logged per channel when they become valid or are lost, on a width change over 1 %, and at most every 30 s while the area changes (`[Rate] Channel 1: width 30480 mm, area 0.84 ha`).
@@ -250,11 +253,12 @@ Every rate element of every connected implement (the rows of the VT rate source 
 | 17 | Source | The chosen channel for Source, else `0` |
 | 18 | Resolved channel | The channel driving the element now, `0` = none |
 | 19 | Rx state | `0` off, `1` starting, `2` active, `3` refused, `4` fallback |
-| 20 | Flags | bit 0 applying: assignments locked |
+| 20 | Flags | bit 0 applying: assignments locked; bit 1 not installed: the element last reported DDI 158 = 3 (e.g. the product disabled on its own VT), whatever its Rx state |
 | 21 | Implement number | 1-based position among connected implements, for labels |
-| 22 | Designator length | `n`, 0–32 |
-| 23.. | Designator | The element's DDOP designator, UTF-8, `n` bytes |
-| 23+n.. | Implement name | UTF-8, 0–32 bytes, to the end; empty for an implement without sections |
+| 22 | Share | `0`–`100` %, see `0xF7` |
+| 23 | Designator length | `n`, 0–32 |
+| 24.. | Designator | The element's DDOP designator, UTF-8, `n` bytes |
+| 24+n.. | Implement name | UTF-8, 0–32 bytes, to the end; empty for an implement without sections |
 
 #### `0xDD` — Hardware message
 

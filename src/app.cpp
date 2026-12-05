@@ -945,7 +945,7 @@ void Application::setup_udp_connections()
 					tcServer->update_rate_rx_request(channel, value);
 				}
 			}
-			else if (pgn == 0xF7 && data.size() >= 14) // 247 - Set an element's rate source: [NAME u64][element][DDI][mode][source]
+			else if (pgn == 0xF7 && data.size() >= 14) // 247 - Set an element's rate source: [NAME u64][element][DDI][mode][source][share, optional]
 			{
 				std::uint64_t clientName = 0;
 				for (std::uint8_t i = 0; i < 8; i++)
@@ -956,11 +956,14 @@ void Application::setup_udp_connections()
 				const std::uint16_t ddi = static_cast<std::uint16_t>(data[10] | (data[11] << 8));
 				const std::uint8_t modeValue = data[12];
 				const std::uint8_t source = data[13];
+				// share 0-100 (Products_Sections_Modules_Design.md § 3); 0xFF or absent = keep (100 after a change of source)
+				const std::uint8_t share = (data.size() >= 15 && data[14] <= 100) ? data[14] : MyTCServer::SHARE_KEEP;
 				if (modeValue <= static_cast<std::uint8_t>(RateAssignMode::None))
 				{
 					const auto mode = static_cast<RateAssignMode>(modeValue);
-					const RateAssignResult result = tcServer->set_rate_assignment(clientName, elementNumber, ddi, mode, source);
-					const std::string modeText = (mode == RateAssignMode::Auto) ? std::string("Auto") : (mode == RateAssignMode::None) ? std::string("None") : "Source " + std::to_string(source);
+					const RateAssignResult result = tcServer->set_rate_assignment(clientName, elementNumber, ddi, mode, source, share);
+					const std::string modeText = ((mode == RateAssignMode::Auto) ? std::string("Auto") : (mode == RateAssignMode::None) ? std::string("None") : "Source " + std::to_string(source)) +
+					  (share != MyTCServer::SHARE_KEEP ? ", share " + std::to_string(int(share)) + "%" : std::string());
 					const char *resultText = (result == RateAssignResult::Done) ? "done" : (result == RateAssignResult::Unchanged) ? "unchanged" : (result == RateAssignResult::Applying) ? "refused, implement applying" : "not found";
 					log("Rate") << "RateController: element " << elementNumber << " (DDI " << ddi << ") of " << clientName << " -> " << modeText << ": " << resultText << std::endl;
 					lastImplementListCheckMs = 0; // the changed row goes back at once
@@ -1466,8 +1469,8 @@ namespace
 void Application::send_implement_list()
 {
 	// PGN 0xF6 to RateController, one message per rate element (RC_Isobus_Mode_Design.md § 10.2):
-	// [generation u16][row][rows] then [NAME u64][element][DDI][mode][source][resolved][Rx state][flags: bit 0 applying]
-	// [implement no.][designator length][designator][implement name]; rows 0 = no rate elements (header only)
+	// [generation u16][row][rows] then [NAME u64][element][DDI][mode][source][resolved][Rx state][flags: bit 0 applying, bit 1 158 = 3]
+	// [implement no.][share %][designator length][designator][implement name]; rows 0 = no rate elements (header only)
 	if (!rateControllerEndpoint)
 	{
 		implementRows.clear();
@@ -1500,8 +1503,9 @@ void Application::send_implement_list()
 		row.push_back((assignment.mode == RateAssignMode::Source) ? assignment.source : 0);
 		row.push_back(assignment.resolved);
 		row.push_back(static_cast<std::uint8_t>(assignment.rxState));
-		row.push_back(assignment.applying ? 0x01 : 0x00);
+		row.push_back(static_cast<std::uint8_t>((assignment.applying ? 0x01 : 0x00) | (assignment.notInstalled ? 0x02 : 0x00)));
 		row.push_back(assignment.clientIndex);
+		row.push_back(assignment.share);
 		std::vector<std::uint8_t> designator;
 		append_utf8_cut(designator, assignment.designator, IMPLEMENT_TEXT_MAX);
 		row.push_back(static_cast<std::uint8_t>(designator.size()));
@@ -2262,7 +2266,8 @@ void Application::refresh_vt_assign_page()
 	}
 	auto rowLabel = [implements](const RateAssignmentRow &row) {
 		const std::string name = row.designator.empty() ? "Element " + std::to_string(row.elementNumber) : row.designator;
-		return (implements > 1 ? std::to_string(row.clientIndex) + ":" : std::string()) + name;
+		const std::string share = (row.share < 100) ? " " + std::to_string(int(row.share)) + "%" : std::string(); // set in RateController
+		return (implements > 1 ? std::to_string(row.clientIndex) + ":" : std::string()) + name + share;
 	};
 
 	// Source names in the shared list items

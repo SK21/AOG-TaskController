@@ -1286,9 +1286,36 @@ void MyTCServer::send_rate_to_elements(std::uint8_t channel, std::uint16_t ddi, 
 			if (element.channel == channel && element.ddi == ddi &&
 			    (element.rxState == RxState::Starting || element.rxState == RxState::Active))
 			{
-				send_set_value(client.first, ddi, element.elementNumber, value);
+				send_set_value(client.first, ddi, element.elementNumber, share_of(value, element));
 			}
 		}
+	}
+}
+
+std::int32_t MyTCServer::share_of(std::int32_t value, const RateElement &element)
+{
+	return static_cast<std::int32_t>(static_cast<std::int64_t>(value) * std::min<std::uint8_t>(element.share, 100) / 100);
+}
+
+void MyTCServer::apply_share(std::shared_ptr<isobus::ControlFunction> client, RateElement &element)
+{
+	if (element.rxState == RxState::Starting || element.rxState == RxState::Active)
+	{
+		const RateChannel &rate = rateChannels[element.channel == 0 ? 0 : element.channel - 1];
+		if (element.channel != 0 && rate.ddi == element.ddi && rate.lastReceivedMs != 0)
+		{
+			send_set_value(client, element.ddi, element.elementNumber, share_of(rate.value, element));
+		}
+	}
+	else if (element.rxState == RxState::Default || element.rxState == RxState::Fallback)
+	{
+		send_set_value(client, element.ddi, element.elementNumber, element.hasDefault ? share_of(element.defaultRate, element) : 0);
+	}
+	else if (element.rxState == RxState::Off && element.share < 100 && element.assignMode == RateAssignMode::Source)
+	{
+		// handed back (its own full VT rate) and now below 100: default x share instead (G1)
+		const std::string how = rate_element_to_default(client, element, RxState::Default);
+		log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, " << how << std::endl;
 	}
 }
 
@@ -1302,10 +1329,17 @@ std::string MyTCServer::rate_element_to_default(std::shared_ptr<isobus::ControlF
 	constexpr std::uint16_t DDI_RX_SOURCE = 287;
 	std::string how;
 	// ISO (Rx_HandBack_vs_OffMap_Design.md § 6): 158 stays 1, 287 = 2 labels the setpoint, the implement applies it.
-	// Shares (later): the default x the module's share, so a 0% module gets 287 = 2 and 0.
-	if (element.hasDefault)
+	// Shares (Products_Sections_Modules_Design.md § 3): the default x the module's share, so a 0% module gets 287 = 2
+	// and 0. Below 100% never handed back (its own full VT rate): without a default it gets 0 (stop).
+	const bool shared = element.share < 100;
+	if (element.hasDefault || shared)
 	{
-		how = "default rate " + std::to_string(element.defaultRate);
+		const std::int32_t value = element.hasDefault ? share_of(element.defaultRate, element) : 0;
+		how = element.hasDefault ? "default rate " + std::to_string(element.defaultRate) : std::string("no default rate");
+		if (shared)
+		{
+			how += " x " + std::to_string(int(element.share)) + "% = " + std::to_string(value);
+		}
 		element.rxState = newState;
 		element.noReply = false;
 		element.rxTries = 0;
@@ -1322,7 +1356,7 @@ std::string MyTCServer::rate_element_to_default(std::shared_ptr<isobus::ControlF
 			{
 				send_set_value(client, DDI_RX_SOURCE, element.sourceElement, 2); // 2 = Prescription Default
 			}
-			send_set_value(client, element.ddi, element.elementNumber, element.defaultRate);
+			send_set_value(client, element.ddi, element.elementNumber, value);
 		}
 	}
 	else if (element.has158)
@@ -1359,11 +1393,11 @@ void MyTCServer::send_rx_command(std::shared_ptr<isobus::ControlFunction> client
 		}
 		if (onDefault)
 		{
-			send_set_value(client, element.ddi, element.elementNumber, element.defaultRate);
+			send_set_value(client, element.ddi, element.elementNumber, element.hasDefault ? share_of(element.defaultRate, element) : 0);
 		}
 		else if (rate && rate->ddi == element.ddi && rate->lastReceivedMs != 0)
 		{
-			send_set_value(client, element.ddi, element.elementNumber, rate->value);
+			send_set_value(client, element.ddi, element.elementNumber, share_of(rate->value, element));
 		}
 	}
 	else if (element.has158)
@@ -1396,18 +1430,28 @@ void MyTCServer::start_rate_element(std::shared_ptr<isobus::ControlFunction> cli
 
 void MyTCServer::hand_back_rate_element(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState)
 {
-	element.rxState = newState;
-	element.noReply = false;
-	element.rxTries = 0;
-	element.rxWanted = 0;
-	if (element.has158)
+	if (element.share < 100)
 	{
-		send_rx_command(client, element, nullptr); // no 0 setpoint: in manual the implement uses its own rate
+		// a share below 100 is never handed back: its own VT rate is the product's full rate, so a 0% standby tank would
+		// start and a split would double (Products_Sections_Modules_Design.md § 7 G1). Default x share instead.
+		const std::string how = rate_element_to_default(client, element, RxState::Default);
+		log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, not handed back, " << how << std::endl;
 	}
 	else
 	{
-		element.rxConfirming = false;
-		send_set_value(client, element.ddi, element.elementNumber, 0); // no 158 to hand back with: stop it
+		element.rxState = newState;
+		element.noReply = false;
+		element.rxTries = 0;
+		element.rxWanted = 0;
+		if (element.has158)
+		{
+			send_rx_command(client, element, nullptr); // no 0 setpoint: in manual the implement uses its own rate
+		}
+		else
+		{
+			element.rxConfirming = false;
+			send_set_value(client, element.ddi, element.elementNumber, 0); // no 158 to hand back with: stop it
+		}
 	}
 }
 
@@ -1473,8 +1517,9 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 			element.defaultRate = value;
 			if (changed && (element.rxState == RxState::Default || element.rxState == RxState::Fallback))
 			{
-				log("Rate") << rate_element_text(element) << ": default rate now " << value << ", sent" << std::endl;
-				send_set_value(client, element.ddi, element.elementNumber, value);
+				log("Rate") << rate_element_text(element) << ": default rate now " << value << ", sent"
+				            << (element.share < 100 ? " x " + std::to_string(int(element.share)) + "%" : std::string()) << std::endl;
+				send_set_value(client, element.ddi, element.elementNumber, share_of(value, element));
 			}
 		}
 
@@ -1504,12 +1549,13 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 				// the implement or its operator turned prescription control back on: while RC's VR is on, follow RC's
 				// setpoints again, starting with the current one (setpoints only go to STARTING / ACTIVE elements)
 				const RateChannel &rate = rateChannels[element.channel - 1];
-				if (rate.vrOn && !rate.lost && rate.offMap)
+				const bool rcRate = rate.vrOn && !rate.lost;
+				if ((rcRate && rate.offMap) || (!rcRate && element.share < 100)) // below 100%: never its own full VT rate (G1)
 				{
 					log("Rate") << rate_element_text(element) << ": implement turned prescription control on, off the map" << std::endl;
 					rate_element_to_default(client, element, RxState::Default);
 				}
-				else if (rate.vrOn && !rate.lost)
+				else if (rcRate)
 				{
 					element.rxState = RxState::Active;
 					element.rxWanted = 1;
@@ -1517,7 +1563,7 @@ void MyTCServer::on_rx_value(std::shared_ptr<isobus::ControlFunction> client, Cl
 					log("Rate") << rate_element_text(element) << ": implement turned prescription control on" << std::endl;
 					if (rate.ddi == element.ddi && rate.lastReceivedMs != 0)
 					{
-						send_set_value(client, element.ddi, element.elementNumber, rate.value);
+						send_set_value(client, element.ddi, element.elementNumber, share_of(rate.value, element));
 					}
 				}
 			}
@@ -1661,9 +1707,11 @@ void MyTCServer::update_rate_rx_request(std::uint8_t channel, std::int32_t value
 		{
 			for (auto &element : client.second.get_rate_elements_mutable())
 			{
-				// also an element that is OFF but never commanded (just connected) and not known to be off
+				// also an element that is OFF but never commanded (just connected) and not known to be off. Below 100% it
+				// goes to default x share instead (hand_back_rate_element, G1); once there, or REFUSED, it stays.
 				const bool neverCommanded = element.rxState == RxState::Off && element.rxTries == 0 && element.has158 && element.rxReported != 0;
-				if (element.channel == channel && (element.rxState != RxState::Off || neverCommanded))
+				const bool sharedSettled = element.share < 100 && (element.rxState == RxState::Default || element.rxState == RxState::Refused);
+				if (element.channel == channel && !sharedSettled && (element.rxState != RxState::Off || neverCommanded || element.share < 100))
 				{
 					hand_back_rate_element(client.first, element, RxState::Off);
 				}
@@ -2077,6 +2125,22 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		bool noReply = false;
 		bool modeSeen = false;
 
+		// shares (Products_Sections_Modules_Design.md § 4): any element below 100% = modules on the same strip (C): one
+		// width (the largest), the rates add up, one area (the largest). Else side by side (B): widths add up, the rate is
+		// the width-weighted mean, areas add up per implement.
+		bool sameStrip = false;
+		for (const auto &client : clients)
+		{
+			for (const auto &element : client.second.get_rate_elements())
+			{
+				sameStrip = sameStrip || (element.channel == channel && element.share < 100);
+			}
+		}
+		std::int64_t widthMax = 0;
+		std::int64_t rateWeighted = 0;
+		std::int64_t rateWeight = 0;
+		std::int32_t areaMax = 0;
+
 		for (auto &client : clients)
 		{
 			for (auto &element : client.second.get_rate_elements_mutable())
@@ -2137,14 +2201,17 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 
 				// width and area are states, not rates: valid from the first value while the implement is connected
 				const bool widthReported = element.hasWidth && element.widthMs != 0;
+				const std::int32_t elementWidth = widthReported ? element.widthValue : client.second.get_active_section_width_mm();
 				const std::pair<isobus::ControlFunction *, std::uint32_t> widthKey(client.first.get(), widthReported ? element.widthElement : 0x10000u);
 				if (std::find(widthsCounted.begin(), widthsCounted.end(), widthKey) == widthsCounted.end())
 				{
 					widthsCounted.push_back(widthKey);
-					widthSum += widthReported ? element.widthValue : client.second.get_active_section_width_mm();
+					widthSum += elementWidth;
 					widthSeen = true;
 				}
+				widthMax = std::max<std::int64_t>(widthMax, elementWidth);
 				const std::int32_t area = (element.hasArea && element.areaMs != 0) ? element.areaValue : client.second.get_fallback_area_m2();
+				areaMax = std::max(areaMax, area);
 				auto areaEntry = areaByClient.find(client.first.get());
 				if (areaEntry == areaByClient.end())
 				{
@@ -2160,6 +2227,8 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 					actuals.actualDdi = element.actualDdi;
 					rateSum += element.actualValue;
 					rateCount++;
+					rateWeighted += static_cast<std::int64_t>(element.actualValue) * std::max<std::int32_t>(0, elementWidth);
+					rateWeight += std::max<std::int32_t>(0, elementWidth);
 				}
 
 				const std::pair<isobus::ControlFunction *, std::uint32_t> totalKey(client.first.get(), (static_cast<std::uint32_t>(element.totalElement) << 16) | element.totalDdi);
@@ -2189,7 +2258,16 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 
 		if (rateCount > 0)
 		{
-			actuals.rate = static_cast<std::int32_t>(rateSum / rateCount);
+			std::int64_t rate = rateSum / rateCount; // no widths known: the plain mean
+			if (sameStrip)
+			{
+				rate = rateSum;
+			}
+			else if (rateWeight > 0)
+			{
+				rate = rateWeighted / rateWeight;
+			}
+			actuals.rate = static_cast<std::int32_t>(std::max<std::int64_t>(INT32_MIN, std::min<std::int64_t>(rate, INT32_MAX)));
 			actuals.flags |= 0x01;
 		}
 		if (totalSeen)
@@ -2209,7 +2287,7 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		}
 		if (widthSeen)
 		{
-			actuals.widthMm = static_cast<std::int32_t>(std::max<std::int64_t>(0, std::min<std::int64_t>(widthSum, INT32_MAX)));
+			actuals.widthMm = static_cast<std::int32_t>(std::max<std::int64_t>(0, std::min<std::int64_t>(sameStrip ? widthMax : widthSum, INT32_MAX)));
 			actuals.flags |= 0x40;
 		}
 		if (!areaByClient.empty())
@@ -2219,7 +2297,7 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 			{
 				areaSum += std::max<std::int32_t>(0, entry.second);
 			}
-			actuals.areaM2 = static_cast<std::int32_t>(std::min<std::int64_t>(areaSum, INT32_MAX));
+			actuals.areaM2 = static_cast<std::int32_t>(std::min<std::int64_t>(sameStrip ? std::max<std::int32_t>(0, areaMax) : areaSum, INT32_MAX));
 			actuals.flags |= 0x80;
 		}
 
@@ -2335,6 +2413,17 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 			pendingRateMessages.push_back(messageText);
 		}
 	}
+
+	// G2 (Products_Sections_Modules_Design.md § 7): a stored share below 100 with no RC rate (RC not running, VR off, or
+	// its channel not announced yet) never runs the implement's own full VT rate: default x share at once
+	for (auto &element : state.get_rate_elements_mutable())
+	{
+		if (element.share < 100 && element.assignMode == RateAssignMode::Source && element.rxState == RxState::Off)
+		{
+			const std::string how = rate_element_to_default(client, element, RxState::Default);
+			log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, no RC rate, " << how << std::endl;
+		}
+	}
 }
 
 std::uint8_t MyTCServer::resolve_rate_source(const RateElement &element, std::uint8_t &autoCandidates, std::string &sameType) const
@@ -2386,6 +2475,7 @@ void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &st
 				const std::uint16_t ddi = entry.value("ddi", static_cast<std::uint16_t>(0));
 				const std::string mode = entry.value("mode", std::string("auto"));
 				const std::uint8_t source = entry.value("source", static_cast<std::uint8_t>(0));
+				const int share = entry.value("share", 100); // files from before shares: 100
 
 				bool found = false;
 				bool sameElementOtherDdi = false;
@@ -2410,9 +2500,11 @@ void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &st
 					{
 						element.assignMode = RateAssignMode::Source;
 						element.assignSource = source;
+						element.share = static_cast<std::uint8_t>(std::max(0, std::min(share, 100)));
 					}
 					log("Rate") << "Element " << element.elementNumber << " \"" << element.designator << "\" (DDI " << element.ddi
-					            << "): stored rate source " << (element.assignMode == RateAssignMode::None ? std::string("None") : std::to_string(element.assignSource)) << std::endl;
+					            << "): stored rate source " << (element.assignMode == RateAssignMode::None ? std::string("None") : std::to_string(element.assignSource))
+					            << (element.share < 100 ? ", share " + std::to_string(int(element.share)) + "%" : std::string()) << std::endl;
 				}
 				if (!found)
 				{
@@ -2453,6 +2545,10 @@ void MyTCServer::save_rate_assignments(std::uint64_t clientName, const ClientSta
 		{
 			entry["source"] = element.assignSource;
 			entry["sourceName"] = rateChannels[element.assignSource - 1].name; // for the reader and the log only
+			if (element.share != 100)
+			{
+				entry["share"] = element.share;
+			}
 		}
 		elements.push_back(entry);
 	}
@@ -2511,13 +2607,15 @@ RateAssignmentSnapshot MyTCServer::get_rate_assignments()
 			resolve_rate_source(element, row.autoCandidates, sameType);
 			row.rxState = element.rxState;
 			row.applying = applying;
+			row.share = element.share;
+			row.notInstalled = element.has158 && element.rxReported == 3;
 			snapshot.rows.push_back(row);
 		}
 	}
 	return snapshot;
 }
 
-RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source)
+RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source, std::uint8_t share)
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
 	RateAssignResult result = RateAssignResult::NotFound;
@@ -2538,23 +2636,47 @@ RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::
 			const std::uint8_t newSource = (mode == RateAssignMode::Source) ? source : 0;
 			const std::string elementText = "Element " + std::to_string(element.elementNumber) + " \"" + element.designator + "\" (DDI " + std::to_string(element.ddi) + ")";
 			const std::string choiceText = (mode == RateAssignMode::Auto) ? std::string("Auto") : (mode == RateAssignMode::None) ? std::string("None") : std::to_string(newSource) + " \"" + rateChannels[newSource - 1].name + "\"";
-			if ((element.assignMode == mode) && (element.assignSource == newSource))
+			const bool sourceChanged = (element.assignMode != mode) || (element.assignSource != newSource);
+			// a share only means something on a chosen source; a new source starts at 100 unless one is given
+			std::uint8_t newShare = sourceChanged ? 100 : element.share;
+			if ((mode == RateAssignMode::Source) && (share != SHARE_KEEP))
+			{
+				newShare = std::min<std::uint8_t>(share, 100);
+			}
+			if (mode != RateAssignMode::Source)
+			{
+				newShare = 100;
+			}
+
+			if (!sourceChanged && (newShare == element.share))
 			{
 				result = RateAssignResult::Unchanged;
+			}
+			else if (!sourceChanged)
+			{
+				// share only (Products_Sections_Modules_Design.md § 3): allowed while applying, sent at once
+				result = RateAssignResult::Done;
+				log("Rate") << elementText << ": share " << int(element.share) << "% -> " << int(newShare) << "%" << std::endl;
+				element.share = newShare;
+				save_rate_assignments(clientName, client.second);
+				apply_share(client.first, element);
 			}
 			else if (client.second.is_applying())
 			{
 				result = RateAssignResult::Applying;
-				log("Rate") << elementText << ": rate source " << choiceText << " refused on the VT, the implement is applying (turn sections off)" << std::endl;
+				log("Rate") << elementText << ": rate source " << choiceText << " refused, the implement is applying (turn sections off)" << std::endl;
 			}
 			else
 			{
 				result = RateAssignResult::Done;
 				element.assignMode = mode;
 				element.assignSource = newSource;
-				log("Rate") << elementText << ": rate source set to " << choiceText << " on the VT" << std::endl;
+				element.share = newShare;
+				log("Rate") << elementText << ": rate source set to " << choiceText
+				            << (newShare < 100 ? ", share " + std::to_string(int(newShare)) + "%" : std::string()) << std::endl;
 				save_rate_assignments(clientName, client.second);
 				match_rate_elements(client.first, client.second, false);
+				apply_share(client.first, element);
 			}
 		}
 	}
