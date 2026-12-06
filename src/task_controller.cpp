@@ -2210,16 +2210,23 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 					widthSeen = true;
 				}
 				widthMax = std::max<std::int64_t>(widthMax, elementWidth);
-				const std::int32_t area = (element.hasArea && element.areaMs != 0) ? element.areaValue : client.second.get_fallback_area_m2();
-				areaMax = std::max(areaMax, area);
-				auto areaEntry = areaByClient.find(client.first.get());
-				if (areaEntry == areaByClient.end())
+				// an element with its own area (DDI 116) counts only once that has come: the fallback before it (width x
+				// speed since the connection, from 0) made RateController take ~0 as its base and count the implement's
+				// whole stored total again after every reconnect
+				const bool areaPending = element.hasArea && element.areaMs == 0;
+				if (!areaPending)
 				{
-					areaByClient[client.first.get()] = area;
-				}
-				else
-				{
-					areaEntry->second = std::max(areaEntry->second, area);
+					const std::int32_t area = element.hasArea ? element.areaValue : client.second.get_fallback_area_m2();
+					areaMax = std::max(areaMax, area);
+					auto areaEntry = areaByClient.find(client.first.get());
+					if (areaEntry == areaByClient.end())
+					{
+						areaByClient[client.first.get()] = area;
+					}
+					else
+					{
+						areaEntry->second = std::max(areaEntry->second, area);
+					}
 				}
 
 				if (element.actualDdi != 0 && element.actualMs != 0 && !isobus::SystemTiming::time_expired_ms(element.actualMs, RATE_ACTUAL_FRESH_MS))
