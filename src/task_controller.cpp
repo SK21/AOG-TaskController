@@ -2376,6 +2376,14 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 			{
 				start_rate_element(client, live, rate); // the channel's rate at once, as a fresh request
 			}
+			else if (channel != 0 && rate.vrOn && rate.offMap && !rate.lost)
+			{
+				// joins a channel that is off the map: RC's OffMap acts only on the elements already there (only the
+				// first acts), and RC sends its 0xF2 before its 0xF4, so an element matched at start-up off the map
+				// stayed handed back (158 = 0) instead of going to its default rate
+				const std::string how = rate_element_to_default(client, live, RxState::Default);
+				log("Rate") << rate_element_text(live) << ": joins channel " << int(channel) << " off the map, " << how << std::endl;
+			}
 		}
 
 		if (changed || reportAll)
