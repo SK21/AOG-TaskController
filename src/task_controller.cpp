@@ -78,6 +78,39 @@ static bool find_owning_element_number(isobus::DeviceDescriptorObjectPool &pool,
 	return false;
 }
 
+// The DDIs the TC pushes to implements as guidance data.
+static bool is_guidance_data_ddi(std::uint16_t ddi)
+{
+	switch (static_cast<isobus::DataDescriptionIndex>(ddi))
+	{
+		case isobus::DataDescriptionIndex::GNSSQuality:
+		case isobus::DataDescriptionIndex::GuidanceTrackSequenceNumber:
+		case isobus::DataDescriptionIndex::UniqueGuidanceReferenceLineID:
+		case isobus::DataDescriptionIndex::ActualGuidanceTrackNumber:
+		case isobus::DataDescriptionIndex::GuidanceTrackNumberToTheRight:
+		case isobus::DataDescriptionIndex::GuidanceTrackNumberToTheLeft:
+		case isobus::DataDescriptionIndex::GuidanceLineSwathWidth:
+		case isobus::DataDescriptionIndex::GuidanceLineDeviation:
+			return true;
+		default:
+			return false;
+	}
+}
+
+// The DDIs used to negotiate a track control level and report the control state.
+static bool is_track_control_ddi(std::uint16_t ddi)
+{
+	switch (static_cast<isobus::DataDescriptionIndex>(ddi))
+	{
+		case isobus::DataDescriptionIndex::SupportedTrackControlLevels:
+		case isobus::DataDescriptionIndex::SetpointTrackControlLevel:
+		case isobus::DataDescriptionIndex::TrackControlState:
+			return true;
+		default:
+			return false;
+	}
+}
+
 // The device element with the given element number, nullptr when there is none.
 static std::shared_ptr<isobus::task_controller_object::DeviceElementObject> element_by_number(isobus::DeviceDescriptorObjectPool &pool, std::uint16_t elementNumber)
 {
@@ -414,12 +447,65 @@ bool ClientState::try_get_element_work_state(std::uint16_t elementNumber, bool &
 	return false;
 }
 
+std::uint32_t ClientState::update_guidance_track_sequence(std::int32_t trackNumber, std::uint32_t referenceLineId)
+{
+	// A line switch can land on the same track index, so compare the reference line too.
+	if ((trackNumber != lastSentTrackNumber) || (referenceLineId != lastSentReferenceLineId))
+	{
+		guidanceTrackSequenceNumber++;
+		lastSentTrackNumber = trackNumber;
+		lastSentReferenceLineId = referenceLineId;
+	}
+	return guidanceTrackSequenceNumber;
+}
+
+int ClientState::get_supported_track_control_levels() const
+{
+	return supportedTrackControlLevels;
+}
+
+void ClientState::set_supported_track_control_levels(int levels)
+{
+	supportedTrackControlLevels = levels;
+}
+
+std::optional<std::int32_t> ClientState::get_written_track_control_level() const
+{
+	return writtenTrackControlLevel;
+}
+
+void ClientState::set_written_track_control_level(std::int32_t level)
+{
+	writtenTrackControlLevel = level;
+}
+
+bool ClientState::are_track_control_ddis_mapped() const
+{
+	return trackControlDdisMapped;
+}
+
+void ClientState::mark_track_control_ddis_mapped()
+{
+	trackControlDdisMapped = true;
+}
+
+bool ClientState::is_track_negotiation_complete() const
+{
+	return trackNegotiationComplete;
+}
+
+void ClientState::set_track_negotiation_complete(bool complete)
+{
+	trackNegotiationComplete = complete;
+}
+
 void ClientState::clear_rate_elements()
 {
 	rateElements.clear();
 	rxGroups.clear();
 	sourceGroups.clear();
 	rateSubscriptions.clear();
+	storedAbsentAssignments.clear();
 	rateSubscribed = false;
 	rateReported = false;
 }
@@ -867,7 +953,10 @@ bool MyTCServer::change_designator(std::shared_ptr<isobus::ControlFunction>, std
 bool MyTCServer::deactivate_object_pool(std::shared_ptr<isobus::ControlFunction> partnerCF)
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
-	clients.erase(partnerCF);
+	if (clients.erase(partnerCF) > 0)
+	{
+		match_rate_elements_after_client_change(); // an Auto element held back by this implement's may resolve now
+	}
 	uploadedPools.erase(partnerCF);
 	return true;
 }
@@ -875,7 +964,10 @@ bool MyTCServer::deactivate_object_pool(std::shared_ptr<isobus::ControlFunction>
 bool MyTCServer::delete_device_descriptor_object_pool(std::shared_ptr<isobus::ControlFunction> partnerCF, ObjectPoolDeletionErrors &)
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
-	clients.erase(partnerCF);
+	if (clients.erase(partnerCF) > 0)
+	{
+		match_rate_elements_after_client_change();
+	}
 	uploadedPools.erase(partnerCF);
 	return true;
 }
@@ -912,7 +1004,10 @@ void MyTCServer::on_client_timeout(std::shared_ptr<isobus::ControlFunction> part
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
 	log("TC Server") << "Client " << partner->get_NAME().get_full_name() << " has timed out!" << std::endl;
-	clients.erase(partner);
+	if (clients.erase(partner) > 0)
+	{
+		match_rate_elements_after_client_change();
+	}
 	uploadedPools.erase(partner);
 }
 
@@ -994,6 +1089,64 @@ bool MyTCServer::on_value_command(std::shared_ptr<isobus::ControlFunction> partn
 				}
 			}
 		}
+		break;
+
+		case static_cast<std::uint16_t>(isobus::DataDescriptionIndex::SupportedTrackControlLevels):
+		{
+			// DDI 505 is a BITMASK: bit 0 = Level 1, bit 1 = Level 2, bit 2 = Level 3, so a value
+			// of 3 means Level 1 and 2 are supported (not "Level 3"). DDI 506, which the TC writes
+			// in answer, is an ENUM instead: 0 = no common level, 1 = Level 1, 2 = Level 2, 3 = Level 3.
+			log("TC") << "Implement reports supported track control levels=" << processDataValue
+			          << " (L1=" << ((processDataValue & static_cast<int>(TrackControlLevel::Level1)) ? "yes" : "no")
+			          << " L2=" << ((processDataValue & static_cast<int>(TrackControlLevel::Level2)) ? "yes" : "no")
+			          << " L3=" << ((processDataValue & static_cast<int>(TrackControlLevel::Level3)) ? "yes" : "no") << ")" << std::endl;
+			auto &state = clients[partner];
+			state.set_supported_track_control_levels(processDataValue);
+
+			// Only Level 1 is implemented, so ask for it whenever the implement supports it, even if it
+			// also advertises Level 2 or 3. DDI 505 can change while connected, so write DDI 506 again
+			// whenever the answer changes; the negotiation is open until the implement echoes the new level.
+			const std::int32_t requestedLevel = (processDataValue & static_cast<int>(TrackControlLevel::Level1)) ? 1 : 0;
+			if ((state.get_written_track_control_level() != requestedLevel) &&
+			    state.has_element_number_for_ddi(isobus::DataDescriptionIndex::SetpointTrackControlLevel))
+			{
+				send_set_value(partner,
+				               static_cast<std::uint16_t>(isobus::DataDescriptionIndex::SetpointTrackControlLevel),
+				               state.get_element_number_for_ddi(isobus::DataDescriptionIndex::SetpointTrackControlLevel),
+				               requestedLevel);
+				state.set_written_track_control_level(requestedLevel);
+				state.set_track_negotiation_complete(false);
+				log("TC") << "Wrote track control level " << requestedLevel << std::endl;
+			}
+		}
+		break;
+
+		case static_cast<std::uint16_t>(isobus::DataDescriptionIndex::SetpointTrackControlLevel):
+		{
+			// The implement's echo of the level we wrote completes the negotiation. An echo of an
+			// earlier write, crossing a newer one, does not.
+			auto &state = clients[partner];
+			const bool agreed = (processDataValue == 1) && (state.get_written_track_control_level() == 1);
+			log("TC") << "Implement confirmed track control level " << processDataValue
+			          << (agreed ? " — negotiation complete" : " — no common level") << std::endl;
+			const bool newlyAgreed = agreed && !state.is_track_negotiation_complete();
+			state.set_track_negotiation_complete(agreed);
+
+			// DDI 160 may have gone out before the negotiation completed, so send this implement's state now,
+			// off as well: the one DDI 160 gave it, which follows sectionControlOnConnect, and not AOG's Auto.
+			// After Level 1 went away and came back the implement may still hold an earlier 515 = 1.
+			if (newlyAgreed)
+			{
+				apply_track_control_state(partner, state, state.is_section_control_enabled());
+			}
+		}
+		break;
+
+		case static_cast<std::uint16_t>(isobus::DataDescriptionIndex::TrackControlState):
+		{
+			log("TC") << "Implement reports track control state=" << processDataValue << std::endl;
+		}
+		break;
 	}
 
 	// prescription control state / mode and default rates of the rate elements
@@ -1025,6 +1178,45 @@ std::map<std::shared_ptr<isobus::ControlFunction>, ClientState> MyTCServer::get_
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
 	return clients; // copy, taken while locked — see the declaration's comment
+}
+
+void MyTCServer::map_track_control_ddis(std::shared_ptr<isobus::ControlFunction> client, ClientState &state)
+{
+	// Unlike the guidance data, the implement reports these (supported levels, the echo of the level
+	// we write, its control state), so subscribe to them.
+	for (std::uint32_t i = 0; i < state.get_pool().size(); i++)
+	{
+		auto object = state.get_pool().get_object_by_index(i);
+		if (!object || object->get_object_type() != isobus::task_controller_object::ObjectTypes::DeviceProcessData)
+		{
+			continue;
+		}
+
+		auto processDataObject = std::dynamic_pointer_cast<isobus::task_controller_object::DeviceProcessDataObject>(object);
+		if (!processDataObject || !is_track_control_ddi(processDataObject->get_ddi()))
+		{
+			continue;
+		}
+
+		std::uint16_t elementNumber = 0;
+		if (!find_owning_element_number(state.get_pool(), *processDataObject, elementNumber))
+		{
+			continue;
+		}
+
+		const auto ddi = processDataObject->get_ddi();
+		const auto &entry = isobus::DataDictionary::get_entry(ddi);
+		state.set_element_number_for_ddi(static_cast<isobus::DataDescriptionIndex>(ddi), elementNumber);
+		if (processDataObject->has_trigger_method(isobus::task_controller_object::DeviceProcessDataObject::AvailableTriggerMethods::OnChange))
+		{
+			send_change_threshold_measurement_command(client, ddi, elementNumber, 1);
+			log() << "Subscribed (OnChange) to DDI " << ddi << " (" << entry.to_string() << ") for element " << elementNumber << std::endl;
+		}
+		else
+		{
+			log() << "Mapped (no OnChange) DDI " << ddi << " (" << entry.to_string() << ") to element " << elementNumber << std::endl;
+		}
+	}
 }
 
 void MyTCServer::request_measurement_commands()
@@ -1129,8 +1321,8 @@ void MyTCServer::request_measurement_commands()
 				}
 			}
 
-			// Map GNSS quality (DDI 514) so send_gnss_quality() knows which element to address.
-			// Mapping only: this is a value the TC pushes to the implement, not one to subscribe to.
+			// Map the guidance DDIs so the send_* methods know which element to address.
+			// Mapping only: these are values the TC pushes to the implement, not ones to subscribe to.
 			for (std::uint32_t i = 0; i < client.second.get_pool().size(); i++)
 			{
 				auto object = client.second.get_pool().get_object_by_index(i);
@@ -1140,22 +1332,22 @@ void MyTCServer::request_measurement_commands()
 				}
 
 				auto processDataObject = std::dynamic_pointer_cast<isobus::task_controller_object::DeviceProcessDataObject>(object);
-				if (!processDataObject || processDataObject->get_ddi() != static_cast<std::uint16_t>(isobus::DataDescriptionIndex::GNSSQuality))
+				if (!processDataObject || !is_guidance_data_ddi(processDataObject->get_ddi()))
 				{
 					continue;
 				}
 
 				if (!processDataObject->has_property(isobus::task_controller_object::DeviceProcessDataObject::PropertiesBit::Settable))
 				{
-					log() << "DDI " << processDataObject->get_ddi() << " (GNSS Quality) is declared but not settable, so it is not sent" << std::endl;
+					log() << "DDI " << processDataObject->get_ddi() << " (" << isobus::DataDictionary::get_entry(processDataObject->get_ddi()).to_string() << ") is declared but not settable, so it is not sent" << std::endl;
 					continue;
 				}
 
 				std::uint16_t elementNumber = 0;
 				if (find_owning_element_number(client.second.get_pool(), *processDataObject, elementNumber))
 				{
-					client.second.set_element_number_for_ddi(isobus::DataDescriptionIndex::GNSSQuality, elementNumber);
-					log() << "Mapped DDI " << processDataObject->get_ddi() << " (GNSS Quality) to element "
+					client.second.set_element_number_for_ddi(static_cast<isobus::DataDescriptionIndex>(processDataObject->get_ddi()), elementNumber);
+					log() << "Mapped DDI " << processDataObject->get_ddi() << " (" << isobus::DataDictionary::get_entry(processDataObject->get_ddi()).to_string() << ") to element "
 					      << elementNumber << std::endl;
 				}
 			}
@@ -1226,6 +1418,7 @@ void MyTCServer::request_measurement_commands()
 			}
 			load_rate_assignments(client.first->get_NAME().get_full_name(), client.second);
 			match_rate_elements(client.first, client.second, true); // logged; shown on AOG only once RateController is heard
+			match_rate_elements_after_client_change(); // the others: the Auto rule looks at every implement
 			client.second.rateReported = rcHeard && isobus::SystemTiming::time_expired_ms(rcHeardMs, RC_INFO_SETTLE_MS);
 
 			log() << "Measurement commands sent." << std::endl;
@@ -1238,6 +1431,14 @@ void MyTCServer::request_measurement_commands()
 			{
 				client.second.schedule_initial_section_control(isobus::SystemTiming::get_timestamp_ms() + INITIAL_SECTION_CONTROL_DELAY_MS);
 			}
+		}
+
+		// Track control does not depend on sections, so this runs for every client. Only a pool that
+		// declares DDI 505, 506 or 515 gets measurement commands from it.
+		if (!client.second.are_track_control_ddis_mapped())
+		{
+			map_track_control_ddis(client.first, client.second);
+			client.second.mark_track_control_ddis_mapped();
 		}
 		if (client.second.take_due_initial_section_control(isobus::SystemTiming::get_timestamp_ms()))
 		{
@@ -1312,6 +1513,9 @@ void MyTCServer::apply_section_control_state(std::shared_ptr<isobus::ControlFunc
 {
 	// Always update the local flag
 	state.set_section_control_enabled(enabled);
+
+	// Before the sections check: a track-only implement has none
+	apply_track_control_state(client, state, enabled);
 
 	if (state.get_number_of_sections() == 0)
 	{
@@ -1416,7 +1620,7 @@ void MyTCServer::send_rate_to_elements(std::uint8_t channel, std::uint16_t ddi, 
 			if (element.channel == channel && element.ddi == ddi &&
 			    (element.rxState == RxState::Starting || element.rxState == RxState::Active))
 			{
-				send_set_value(client.first, ddi, element.elementNumber, share_of(value, element));
+				send_set_value(client.first, ddi, element.elementNumber, value);
 			}
 		}
 	}
@@ -1427,49 +1631,13 @@ std::string MyTCServer::rate_element_text(const RateElement &element)
 	return "Element " + std::to_string(element.elementNumber) + " \"" + element.designator + "\"";
 }
 
-std::int32_t MyTCServer::share_of(std::int32_t value, const RateElement &element)
-{
-	return static_cast<std::int32_t>(static_cast<std::int64_t>(value) * std::min<std::uint8_t>(element.share, 100) / 100);
-}
-
-void MyTCServer::apply_share(std::shared_ptr<isobus::ControlFunction> client, RateElement &element)
-{
-	if ((element.share < 100) && (element.rxState == RxState::Off))
-	{
-		// handed back (its own full rate) and now below 100: default x share instead
-		const std::string how = rate_element_to_default(client, element, RxState::Default);
-		log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, " << how << std::endl;
-		return;
-	}
-	if ((element.share == 100) && (element.rxState == RxState::Default))
-	{
-		// kept on its default only for its share: hand back now unless the channel is off the map (a real DEFAULT)
-		const RateChannel *rate = (element.channel != 0) ? &rateChannels[element.channel - 1] : nullptr;
-		const bool offMap = rate && rate->vrOn && rate->offMap && !rate->lost;
-		if (!offMap)
-		{
-			hand_back_rate_element(client, element, RxState::Off);
-			log("Rate") << rate_element_text(element) << ": share 100%, handed back" << std::endl;
-			return;
-		}
-	}
-	send_element_rate(client, element);
-}
-
 std::string MyTCServer::rate_element_to_default(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState)
 {
 	std::string how;
 	// ISO 11783-10 DDI 287 = 2 (Prescription Default): 158 stays 1, 287 = 2 labels the setpoint, the implement applies it.
-	// Shares: the default x the element's share, so a 0% element gets 287 = 2 and 0. Below 100% never handed back (its
-	// own rate is the product's full rate): without a default it gets 0.
-	const bool shared = element.share < 100;
-	if (element.hasDefault || shared)
+	if (element.hasDefault)
 	{
-		how = element.hasDefault ? "default rate " + std::to_string(element.defaultRate) : std::string("no default rate");
-		if (shared)
-		{
-			how += " x " + std::to_string(int(element.share)) + "% = " + std::to_string(element.hasDefault ? share_of(element.defaultRate, element) : 0);
-		}
+		how = "default rate " + std::to_string(element.defaultRate);
 		element.rxState = newState;
 		element.rxWanted = 1;
 		element.heldRate = false;
@@ -1532,7 +1700,7 @@ void MyTCServer::send_element_rate(std::shared_ptr<isobus::ControlFunction> clie
 				const RateChannel &rate = rateChannels[element.channel - 1];
 				if (rate.ddi == element.ddi && rate.lastReceivedMs != 0)
 				{
-					send_set_value(client, element.ddi, element.elementNumber, share_of(rate.value, element));
+					send_set_value(client, element.ddi, element.elementNumber, rate.value);
 				}
 			}
 			break;
@@ -1543,16 +1711,48 @@ void MyTCServer::send_element_rate(std::shared_ptr<isobus::ControlFunction> clie
 		case RxState::NotReleased:
 			if (element.hasDefault)
 			{
-				send_set_value(client, element.ddi, element.elementNumber, share_of(element.defaultRate, element));
-			}
-			else if (element.share < 100 && element.rxWanted == 1)
-			{
-				send_set_value(client, element.ddi, element.elementNumber, 0); // below 100% without a default: a real 0, never its own full rate
+				send_set_value(client, element.ddi, element.elementNumber, element.defaultRate);
 			}
 			break;
 
 		default:
 			break;
+	}
+}
+
+void MyTCServer::ask_default_rate(std::shared_ptr<isobus::ControlFunction> client, RateElement &element)
+{
+	const std::uint32_t now = std::max<std::uint32_t>(isobus::SystemTiming::get_timestamp_ms(), 1);
+	send_request_value(client, static_cast<std::uint16_t>(element.ddi + 2), element.defaultElement);
+	if (element.defaultFirstAskMs == 0)
+	{
+		element.defaultFirstAskMs = now;
+	}
+	element.defaultAskMs = now;
+}
+
+void MyTCServer::update_default_requests(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, std::uint32_t now)
+{
+	for (auto &element : state.get_rate_elements_mutable())
+	{
+		// asked once and not arrived; only while RC is heard (no rate traffic for an AOG user without RC)
+		if (!element.liveDefault || element.hasDefault || element.defaultFirstAskMs == 0 || !rcHeard)
+		{
+			continue;
+		}
+		const bool fast = !isobus::SystemTiming::time_expired_ms(element.defaultFirstAskMs, DEFAULT_ASK_FAST_MS);
+		if (!isobus::SystemTiming::time_expired_ms(element.defaultAskMs, fast ? 1000 : 10000))
+		{
+			continue;
+		}
+		if (!fast && (element.defaultAskMs - element.defaultFirstAskMs) < DEFAULT_ASK_FAST_MS)
+		{
+			// the first slow ask: once in the log
+			log("Rate") << rate_element_text(element) << ": no answer to the default rate request (DDI " << element.ddi + 2 << " on element "
+			            << element.defaultElement << ") for " << DEFAULT_ASK_FAST_MS / 1000 << " s, still asking every 10 s" << std::endl;
+		}
+		send_request_value(client, static_cast<std::uint16_t>(element.ddi + 2), element.defaultElement);
+		element.defaultAskMs = std::max<std::uint32_t>(now, 1);
 	}
 }
 
@@ -1578,7 +1778,7 @@ void MyTCServer::update_source_group(std::shared_ptr<isobus::ControlFunction> cl
 			case RxState::Fallback:
 			case RxState::Blocked:
 			case RxState::NotReleased:
-				onDefault = onDefault || member.hasDefault || (member.share < 100); // below 100% it is sent 0, never its own rate
+				onDefault = onDefault || member.hasDefault;
 				break;
 
 			default:
@@ -1699,14 +1899,6 @@ void MyTCServer::start_rate_element(std::shared_ptr<isobus::ControlFunction> cli
 
 void MyTCServer::hand_back_rate_element(std::shared_ptr<isobus::ControlFunction> client, RateElement &element, RxState newState)
 {
-	if (element.share < 100)
-	{
-		// a share below 100 is never handed back: its own rate is the product's full rate, so a 0% standby tank would start
-		// and a split would double. Default x share instead; it keeps wanting TC control, so a shared 158 stays 1.
-		const std::string how = rate_element_to_default(client, element, (newState == RxState::Fallback) ? RxState::Fallback : RxState::Default);
-		log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, not handed back, " << how << std::endl;
-		return;
-	}
 	element.rxState = newState;
 	element.rxWanted = 0;
 	element.heldRate = false;
@@ -1930,8 +2122,7 @@ void MyTCServer::on_rx_group_value(std::shared_ptr<isobus::ControlFunction> clie
 				continue;
 			}
 			const RateChannel &rate = rateChannels[member.channel - 1];
-			const bool rcRate = rate.vrOn && !rate.lost;
-			if (!rcRate && member.share == 100)
+			if (!rate.vrOn || rate.lost)
 			{
 				continue;
 			}
@@ -1940,9 +2131,9 @@ void MyTCServer::on_rx_group_value(std::shared_ptr<isobus::ControlFunction> clie
 				group.commanded = 1; // already on: no 158 command for it
 				reactivated = true;
 			}
-			if (rate.offMap || !rcRate) // below 100% without RC's rate: default x share, never its own full rate
+			if (rate.offMap)
 			{
-				log("Rate") << rate_element_text(member) << ": implement turned prescription control on, " << (rcRate ? "off the map" : "share below 100%") << std::endl;
+				log("Rate") << rate_element_text(member) << ": implement turned prescription control on, off the map" << std::endl;
 				rate_element_to_default(client, member, RxState::Default);
 			}
 			else
@@ -2199,10 +2390,7 @@ void MyTCServer::update_rate_rx_request(std::uint8_t channel, std::int32_t value
 					const RxGroup &group = client.second.get_rx_groups()[element.rxElement];
 					neverCommanded = (group.commanded == -1) && (group.reported != 0);
 				}
-				// below 100% it goes to default x share instead (hand_back_rate_element) and keeps wanting TC control: once
-				// there, or REFUSED, it stays (RC repeats its 0 every second)
-				const bool sharedSettled = element.share < 100 && (element.rxState == RxState::Default || element.rxState == RxState::Refused);
-				if (element.channel == channel && !sharedSettled && (element.rxWanted == 1 || neverCommanded))
+				if (element.channel == channel && (element.rxWanted == 1 || neverCommanded))
 				{
 					hand_back_rate_element(client.first, element, RxState::Off);
 				}
@@ -2357,6 +2545,24 @@ void MyTCServer::update_rate_setpoints()
 	for (auto &client : clients)
 	{
 		update_rate_subscriptions(client.first, client.second); // once RC is heard: none without RateController
+		if (!quiet)
+		{
+			update_default_requests(client.first, client.second, now); // a live default not answered yet: ask again
+		}
+	}
+
+	// an Auto element that kept its channel only because it was applying: matched again once its implement has stopped
+	bool stopped = false;
+	for (const auto &client : clients)
+	{
+		const auto &elements = client.second.get_rate_elements();
+		const bool held = std::any_of(elements.begin(), elements.end(), [](const RateElement &element) { return element.autoHeld; });
+		stopped |= held && !client.second.is_applying();
+	}
+	if (stopped)
+	{
+		log("Rate") << "Stopped applying: rate sources matched again" << std::endl;
+		match_rate_elements();
 	}
 
 	// confirm 158 after each command, whatever RC is doing: per 158 group, also for members off any channel (an element
@@ -2388,10 +2594,12 @@ void MyTCServer::update_rate_setpoints()
 			rate.lost = true;
 			rate.offMap = false; // RC's next OffMap acts again
 			bool alerted = false;
+			bool hasElements = false;
 			for (auto &client : clients)
 			{
 				for (auto &element : client.second.get_rate_elements_mutable())
 				{
+					hasElements |= (element.channel == channel);
 					if (element.channel != channel || (element.rxState != RxState::Starting && element.rxState != RxState::Active))
 					{
 						continue;
@@ -2403,9 +2611,10 @@ void MyTCServer::update_rate_setpoints()
 					alerted = true;
 				}
 			}
-			if (!alerted)
+			if (!alerted && hasElements)
 			{
-				// no element on RC's rate (VR off, or OFF / REFUSED): nothing changes on the implement, but RC is gone
+				// no element on RC's rate (VR off, or OFF / REFUSED): nothing changes on the implement, but RC is gone. Not for a
+				// channel with no elements: RC announces products with nothing on them too
 				pendingRateAlerts.push_back("Channel " + std::to_string(int(channel)) + ": RC lost (implements on their own rate)");
 			}
 		}
@@ -2466,7 +2675,8 @@ void MyTCServer::update_rate_channel_info(std::uint8_t channel, std::uint16_t dd
 	}
 	else if (ddi != 0 && (first || renamed))
 	{
-		// same type, new name (or the first info after the setpoints already matched elements): log their mapping with it
+		// same type, new name (or the first info after the setpoints already matched elements): log their mapping with it.
+		// Nothing on AOG: its message has the product's number, not the name
 		for (auto &client : clients)
 		{
 			for (const auto &element : client.second.get_rate_elements())
@@ -2475,7 +2685,6 @@ void MyTCServer::update_rate_channel_info(std::uint8_t channel, std::uint16_t dd
 				{
 					log("Rate") << "Element " << element.elementNumber << " \"" << element.designator << "\" (DDI " << element.ddi
 					            << ") -> channel " << int(channel) << " \"" << name << "\"" << std::endl;
-					pendingRateMessages.push_back(element.designator + " -> " + (name.empty() ? "channel " + std::to_string(channel) : name));
 				}
 			}
 		}
@@ -2529,6 +2738,15 @@ void MyTCServer::update_rate_subscriptions(std::shared_ptr<isobus::ControlFuncti
 		}
 		log("Rate") << state.get_rate_subscriptions().size() << " rate subscriptions / requests sent" << std::endl;
 		state.get_rate_subscriptions().clear();
+		const std::uint32_t now = std::max<std::uint32_t>(isobus::SystemTiming::get_timestamp_ms(), 1);
+		for (auto &element : state.get_rate_elements_mutable())
+		{
+			if (element.liveDefault && !element.hasDefault && element.defaultFirstAskMs == 0)
+			{
+				element.defaultFirstAskMs = now; // the default request above: asked again until it arrives (update_default_requests)
+				element.defaultAskMs = now;
+			}
+		}
 	}
 
 	if (!state.rateReported && isobus::SystemTiming::time_expired_ms(rcHeardMs, RC_INFO_SETTLE_MS))
@@ -2684,6 +2902,11 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		std::map<isobus::ControlFunction *, std::int32_t> areaByClient;
 		std::int64_t rateSum = 0;
 		std::uint8_t rateCount = 0;
+		// rate: weighted by each element's width (elements on one channel are side by side, each at the full rate), so
+		// a 6 m boom at 100 and a 12 m boom at 130 give 120; the plain mean when any width is 0 or unknown
+		double rateWeighted = 0;
+		double rateWeight = 0;
+		bool rateWidthMissing = false;
 		std::int64_t totalSum = 0;
 		bool totalSeen = false;
 		std::vector<std::pair<isobus::ControlFunction *, std::uint32_t>> totalsCounted; // a parent's total once
@@ -2692,18 +2915,6 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		std::int32_t lowestOther = 3;
 		bool noReply = false;
 		bool modeSeen = false;
-		// shares: any element below 100% = elements on the same strip: one width (the largest), the rates add up, one area
-		// (the largest). Else side by side: widths add up, the rate is the mean, areas add up per implement.
-		bool sameStrip = false;
-		for (const auto &client : clients)
-		{
-			for (const auto &element : client.second.get_rate_elements())
-			{
-				sameStrip = sameStrip || (element.channel == channel && element.share < 100);
-			}
-		}
-		std::int64_t widthMax = 0;
-		std::int32_t areaMax = 0;
 
 		for (auto &client : clients)
 		{
@@ -2747,10 +2958,6 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 				if (element.no158Last)
 				{
 					actuals.states |= RateChannelState::No158LastRate;
-				}
-				if (element.share < 100 && element.rxState == RxState::Default && !rateChannels[channel - 1].offMap)
-				{
-					actuals.states |= RateChannelState::ShareKept; // on default x share because it is never handed back
 				}
 				if (element.has288 && !modeSeen)
 				{
@@ -2797,7 +3004,6 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 					widthSum += widthReported ? element.widthValue : client.second.get_active_section_width_mm();
 					widthSeen = true;
 				}
-				widthMax = std::max<std::int64_t>(widthMax, widthReported ? element.widthValue : client.second.get_active_section_width_mm());
 				// an element with its own area (DDI 116) counts only once that has come: the fallback before it (width x
 				// speed since the connection, from 0) made RateController take ~0 as its base and count the implement's
 				// whole stored total again after every reconnect
@@ -2805,7 +3011,6 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 				if (!areaPending)
 				{
 					const std::int32_t area = element.hasArea ? element.areaValue : client.second.get_fallback_area_m2();
-					areaMax = std::max(areaMax, area);
 					auto areaEntry = areaByClient.find(client.first.get());
 					if (areaEntry == areaByClient.end())
 					{
@@ -2822,6 +3027,16 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 					actuals.actualDdi = element.actualDdi;
 					rateSum += element.actualValue;
 					rateCount++;
+					const std::int32_t rateWidthMm = widthReported ? element.widthValue : client.second.get_active_section_width_mm();
+					if (rateWidthMm > 0)
+					{
+						rateWeighted += static_cast<double>(element.actualValue) * rateWidthMm;
+						rateWeight += rateWidthMm;
+					}
+					else
+					{
+						rateWidthMissing = true;
+					}
 				}
 
 				const std::pair<isobus::ControlFunction *, std::uint32_t> totalKey(client.first.get(), (static_cast<std::uint32_t>(element.totalElement) << 16) | element.totalDdi);
@@ -2851,7 +3066,14 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 
 		if (rateCount > 0)
 		{
-			actuals.rate = static_cast<std::int32_t>(std::min<std::int64_t>(sameStrip ? rateSum : rateSum / rateCount, INT32_MAX));
+			if (!rateWidthMissing && (rateWeight > 0))
+			{
+				actuals.rate = static_cast<std::int32_t>(std::llround(rateWeighted / rateWeight));
+			}
+			else
+			{
+				actuals.rate = static_cast<std::int32_t>(rateSum / rateCount);
+			}
 			actuals.flags |= 0x01;
 		}
 		if (totalSeen)
@@ -2871,7 +3093,7 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 		}
 		if (widthSeen)
 		{
-			actuals.widthMm = static_cast<std::int32_t>(std::max<std::int64_t>(0, std::min<std::int64_t>(sameStrip ? widthMax : widthSum, INT32_MAX)));
+			actuals.widthMm = static_cast<std::int32_t>(std::max<std::int64_t>(0, std::min<std::int64_t>(widthSum, INT32_MAX)));
 			actuals.flags |= 0x40;
 		}
 		if (!areaByClient.empty())
@@ -2881,7 +3103,7 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 			{
 				areaSum += std::max<std::int32_t>(0, entry.second);
 			}
-			actuals.areaM2 = static_cast<std::int32_t>(std::min<std::int64_t>(sameStrip ? std::max<std::int32_t>(0, areaMax) : areaSum, INT32_MAX));
+			actuals.areaM2 = static_cast<std::int32_t>(std::min<std::int64_t>(areaSum, INT32_MAX));
 			actuals.flags |= 0x80;
 		}
 
@@ -2925,6 +3147,13 @@ std::vector<RateChannelActuals> MyTCServer::get_rate_channel_actuals()
 	return result;
 }
 
+// A source as the operator sees it: the number only, as RC can name a product after the elements on it ("Bin 1: no rate
+// from Bin 1")
+static std::string rate_source_text(std::uint8_t source)
+{
+	return "Product " + std::to_string(source);
+}
+
 void MyTCServer::match_rate_elements()
 {
 	for (auto &client : clients)
@@ -2944,8 +3173,16 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 		// exactly one is a match, two or more need a choice
 		std::uint8_t count = 0;
 		std::string sameType;
-		const std::uint8_t channel = resolve_rate_source(element, count, sameType);
+		AutoBlock block = AutoBlock::None;
+		std::string blocker;
+		const std::uint8_t channel = resolve_rate_source(state, element, count, sameType, block, blocker);
 		const bool changed = (channel != element.channel);
+		const bool held = (channel != 0) && (block != AutoBlock::None); // kept only while its implement is applying
+		if (held && !element.autoHeld)
+		{
+			log("Rate") << rate_element_text(element) << ": keeps channel " << int(channel) << " while applying, then assignment needed" << std::endl;
+		}
+		state.get_rate_elements_mutable()[i].autoHeld = held;
 
 		if (changed)
 		{
@@ -2982,9 +3219,8 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 			std::string messageText;
 			if (channel != 0)
 			{
-				const std::string &name = rateChannels[channel - 1].name;
-				logText = elementText + " -> channel " + std::to_string(channel) + " \"" + name + "\"" + (element.assignMode == RateAssignMode::Source ? " (chosen)" : "");
-				messageText = element.designator + " -> " + (name.empty() ? "channel " + std::to_string(channel) : name);
+				logText = elementText + " -> channel " + std::to_string(channel) + " \"" + rateChannels[channel - 1].name + "\"" + (element.assignMode == RateAssignMode::Source ? " (chosen)" : "");
+				messageText = element.designator + " -> " + rate_source_text(channel);
 			}
 			else if (element.assignMode == RateAssignMode::None)
 			{
@@ -2994,11 +3230,21 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 			else if (element.assignMode == RateAssignMode::Source)
 			{
 				logText = elementText + ": chosen source " + std::to_string(element.assignSource) + " is not in use or not this type";
-				messageText = element.designator + ": source " + std::to_string(element.assignSource) + " not available";
+				messageText = element.designator + ": " + rate_source_text(element.assignSource) + " not available";
 			}
-			else if (count > 1)
+			else if (block == AutoBlock::SeveralSources)
 			{
 				logText = elementText + ": channels " + sameType + " are the same type, assignment needed";
+				messageText = element.designator + ": assignment needed";
+			}
+			else if (block == AutoBlock::SameTypeAuto)
+			{
+				logText = elementText + ": same type as \"" + blocker + "\", also on Auto, assignment needed";
+				messageText = element.designator + ": assignment needed";
+			}
+			else if (block == AutoBlock::SourceTaken)
+			{
+				logText = elementText + ": channel " + sameType + " already feeds \"" + blocker + "\", assignment needed";
 				messageText = element.designator + ": assignment needed";
 			}
 			else
@@ -3014,24 +3260,15 @@ void MyTCServer::match_rate_elements(std::shared_ptr<isobus::ControlFunction> cl
 			}
 		}
 	}
-
-	// a share below 100 with no RC rate (RC not running, VR off, or its channel not announced yet) never runs the
-	// implement's own full rate: default x share at once
-	for (auto &element : state.get_rate_elements_mutable())
-	{
-		if (element.share < 100 && element.rxState == RxState::Off)
-		{
-			const std::string how = rate_element_to_default(client, element, RxState::Default);
-			log("Rate") << rate_element_text(element) << ": share " << int(element.share) << "%, no RC rate, " << how << std::endl;
-		}
-	}
 }
 
-std::uint8_t MyTCServer::resolve_rate_source(const RateElement &element, std::uint8_t &autoCandidates, std::string &sameType) const
+std::uint8_t MyTCServer::resolve_rate_source(const ClientState &owner, const RateElement &element, std::uint8_t &autoCandidates, std::string &sameType, AutoBlock &block, std::string &blocker) const
 {
 	std::uint8_t match = 0;
 	autoCandidates = 0;
 	sameType.clear();
+	block = AutoBlock::None;
+	blocker.clear();
 	for (std::uint8_t channel = 1; channel <= MAX_RATE_CHANNELS; channel++)
 	{
 		if (rate_channel_ddi(channel) == element.ddi)
@@ -3056,16 +3293,98 @@ std::uint8_t MyTCServer::resolve_rate_source(const RateElement &element, std::ui
 			break;
 
 		default:
-			result = (autoCandidates == 1) ? match : 0;
+			if (autoCandidates > 1)
+			{
+				block = AutoBlock::SeveralSources;
+			}
+			else if (autoCandidates == 1)
+			{
+				// Auto never puts two elements of one type on one source, on any connected implement: another element of
+				// this type on Auto too, or with this source chosen, leaves this one for the operator (or RateController)
+				// to choose. Judged by modes and chosen sources only, never by the channels set so far, so the result
+				// doesn't depend on the order the implements are matched in.
+				for (const auto &client : clients)
+				{
+					for (const auto &other : client.second.get_rate_elements())
+					{
+						const bool self = (&client.second == &owner) && (other.elementNumber == element.elementNumber) && (other.ddi == element.ddi);
+						if (self || (other.ddi != element.ddi))
+						{
+							continue;
+						}
+						if ((other.assignMode == RateAssignMode::Source) && (other.assignSource == match))
+						{
+							block = AutoBlock::SourceTaken; // wins over SameTypeAuto: the source has an owner
+							blocker = rate_element_label(client.second, other);
+						}
+						else if ((other.assignMode == RateAssignMode::Auto) && (block == AutoBlock::None))
+						{
+							block = AutoBlock::SameTypeAuto;
+							blocker = rate_element_label(client.second, other);
+						}
+					}
+				}
+				result = (block == AutoBlock::None) ? match : 0;
+			}
+
+			// Applying: the rate doesn't change in the middle of a pass because another implement connected or a second source
+			// of the type appeared, as an operator's change is refused then. The element keeps the channel it is on until its
+			// implement stops (update_rate_setpoints matches again), unless another element has chosen that channel: both
+			// would get its rate.
+			if ((block != AutoBlock::None) && (element.channel != 0) && (rate_channel_ddi(element.channel) == element.ddi) && owner.is_applying())
+			{
+				bool chosenByAnother = false;
+				for (const auto &client : clients)
+				{
+					for (const auto &other : client.second.get_rate_elements())
+					{
+						chosenByAnother |= (other.ddi == element.ddi) && (other.assignMode == RateAssignMode::Source) && (other.assignSource == element.channel);
+					}
+				}
+				result = chosenByAnother ? 0 : element.channel;
+			}
 			break;
 	}
 	return result;
 }
 
+std::string MyTCServer::rate_element_label(const ClientState &owner, const RateElement &element) const
+{
+	std::string result = element.designator;
+	if (clients.size() > 1)
+	{
+		// by NAME, as get_rate_assignments numbers them
+		std::uint64_t ownName = 0;
+		for (const auto &client : clients)
+		{
+			if (&client.second == &owner)
+			{
+				ownName = client.first->get_NAME().get_full_name();
+			}
+		}
+		std::uint8_t index = 1;
+		for (const auto &client : clients)
+		{
+			if (client.first->get_NAME().get_full_name() < ownName)
+			{
+				index++;
+			}
+		}
+		result += " (" + std::to_string(index) + ")";
+	}
+	return result;
+}
+
+void MyTCServer::match_rate_elements_after_client_change()
+{
+	log("Rate") << "Implements changed: rate sources matched again" << std::endl;
+	match_rate_elements();
+}
+
 void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &state)
 {
 	const std::string fileName = std::to_string(clientName) + "/rate_assignments.json";
-	bool dropped = false;
+	state.storedAbsentAssignments.clear();
 	try
 	{
 		std::ifstream file(Settings::get_filename_path(fileName));
@@ -3078,7 +3397,6 @@ void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &st
 				const std::uint16_t ddi = entry.value("ddi", static_cast<std::uint16_t>(0));
 				const std::string mode = entry.value("mode", std::string("auto"));
 				const std::uint8_t source = entry.value("source", static_cast<std::uint8_t>(0));
-				const int share = entry.value("share", 100); // files from before shares: 100
 
 				bool found = false;
 				bool sameElementOtherDdi = false;
@@ -3103,17 +3421,16 @@ void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &st
 					{
 						element.assignMode = RateAssignMode::Source;
 						element.assignSource = source;
-						element.share = static_cast<std::uint8_t>(std::max(0, std::min(share, 100)));
 					}
 					log("Rate") << rate_element_text(element) << " (DDI " << element.ddi << "): stored rate source "
-					            << (element.assignMode == RateAssignMode::None ? std::string("None") : (element.assignMode == RateAssignMode::Source ? std::to_string(element.assignSource) : std::string("Auto")))
-					            << (element.share < 100 ? ", share " + std::to_string(int(element.share)) + "%" : std::string()) << std::endl;
+					            << (element.assignMode == RateAssignMode::None ? std::string("None") : (element.assignMode == RateAssignMode::Source ? std::to_string(element.assignSource) : std::string("Auto"))) << std::endl;
 				}
 				if (!found)
 				{
-					dropped = true;
-					log("Rate") << "Stored rate source for element " << elementNumber << " (DDI " << ddi << ") dropped: "
-					            << (sameElementOtherDdi ? "the element's rate DDI changed, back to Auto" : "the element is gone") << std::endl;
+					// kept in the file: when the element is back (with this DDI) it gets its choice again, not Auto
+					state.storedAbsentAssignments.push_back(entry.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+					log("Rate") << "Stored rate source for element " << elementNumber << " (DDI " << ddi << ") kept for later: "
+					            << (sameElementOtherDdi ? "the element's rate DDI is another now" : "the element is not in the pool") << std::endl;
 				}
 			}
 		}
@@ -3125,13 +3442,8 @@ void MyTCServer::load_rate_assignments(std::uint64_t clientName, ClientState &st
 		{
 			element.assignMode = RateAssignMode::Auto;
 			element.assignSource = 0;
-			element.share = 100;
 		}
-	}
-
-	if (dropped)
-	{
-		save_rate_assignments(clientName, state);
+		state.storedAbsentAssignments.clear();
 	}
 }
 
@@ -3154,29 +3466,46 @@ void MyTCServer::save_rate_assignments(std::uint64_t clientName, const ClientSta
 		{
 			entry["source"] = element.assignSource;
 			entry["sourceName"] = rateChannels[element.assignSource - 1].name; // for the reader and the log only: the number is what counts
-			if (element.share != 100)
-			{
-				entry["share"] = element.share;
-			}
 		}
 		elements.push_back(entry);
 	}
+	for (const auto &absent : state.storedAbsentAssignments)
+	{
+		elements.push_back(nlohmann::json::parse(absent, nullptr, false)); // read from the file, so it parses
+	}
 
+	// to a temporary file, then renamed over the old one (as settings.json): a failed write never leaves it empty. A
+	// designator that isn't valid UTF-8 (a Latin-1 "Dünger") is written with U+FFFD: only the element number and DDI count
+	const std::filesystem::path path(Settings::get_filename_path(fileName));
+	std::filesystem::path temporaryPath = path;
+	temporaryPath += ".tmp";
+	std::error_code error;
 	try
 	{
-		std::ofstream file(Settings::get_filename_path(fileName));
-		if (file.is_open())
+		const std::string text = nlohmann::json{ { "elements", elements } }.dump(4, ' ', false, nlohmann::json::error_handler_t::replace);
+		std::ofstream file(temporaryPath, std::ios::out | std::ios::trunc);
+		bool written = file.is_open();
+		if (written)
 		{
-			file << nlohmann::json{ { "elements", elements } }.dump(4) << std::endl;
+			file << text << std::endl;
+			file.close();
+			written = !file.fail();
 		}
-		else
+		if (written)
 		{
-			log("Rate") << "Could not write " << fileName << std::endl;
+			std::filesystem::rename(temporaryPath, path, error); // replaces the old file, also on Windows
+			written = !error;
+		}
+		if (!written)
+		{
+			log("Rate") << "Could not write " << fileName << (error ? ": " + error.message() : std::string()) << "; the stored file is unchanged" << std::endl;
+			std::filesystem::remove(temporaryPath, error);
 		}
 	}
 	catch (const std::exception &e)
 	{
-		log("Rate") << "Could not write " << fileName << ": " << e.what() << std::endl;
+		log("Rate") << "Could not write " << fileName << ": " << e.what() << "; the stored file is unchanged" << std::endl;
+		std::filesystem::remove(temporaryPath, error);
 	}
 }
 
@@ -3253,6 +3582,10 @@ bool MyTCServer::can_ask_again(ClientState &state, const RateElement &element) c
 	{
 		return false;
 	}
+	if (element.has158 && (state.get_rx_groups()[element.rxElement].reported == 3))
+	{
+		return false; // not installed (turned off on the implement): asking again gets 3 again
+	}
 	const RateChannel &rate = rateChannels[element.channel - 1];
 	return rate.vrOn && !rate.lost && (rate.offMap || ((rate.lastReceivedMs != 0) && (rate.ddi == element.ddi)));
 }
@@ -3317,11 +3650,9 @@ void MyTCServer::rate_row_texts(ClientState &state, const RateElement &element, 
 {
 	const RateChannel *rate = (element.channel != 0) ? &rateChannels[element.channel - 1] : nullptr;
 	const bool hasSetpoint = rate && (rate->lastReceivedMs != 0) && (rate->ddi == element.ddi);
-	// values are what the element is sent: x its share; below 100% without a default it gets 0
-	const bool onDefaultValue = element.hasDefault || (element.share < 100);
-	const std::string defaultText = onDefaultValue ? "Default " + format_rate(element.ddi, element.hasDefault ? share_of(element.defaultRate, element) : 0, vtUnits) : std::string("Default rate");
-	const std::string lastText = hasSetpoint ? "Last " + format_rate(element.ddi, share_of(rate->value, element), vtUnits) : std::string("Last rate");
-	const std::string sourceName = rate ? (rate->name.empty() ? "source " + std::to_string(element.channel) : rate->name) : std::string();
+	const std::string defaultText = element.hasDefault ? "Default " + format_rate(element.ddi, element.defaultRate, vtUnits) : std::string("Default rate");
+	const std::string lastText = hasSetpoint ? "Last " + format_rate(element.ddi, rate->value, vtUnits) : std::string("Last rate");
+	const std::string sourceName = rate_source_text(element.channel);
 	const std::string who = row.label + ": ";
 
 	// the member of the same 158 that holds it on (for BLOCKED)
@@ -3340,16 +3671,25 @@ void MyTCServer::rate_row_texts(ClientState &state, const RateElement &element, 
 
 	row.now = "--";
 	row.hint.clear();
-	if ((element.channel == 0) && (element.rxState == RxState::Off))
+	if (row.notInstalled)
 	{
-		return; // no source: None, a chosen source not available, or Auto finding none (the warning line says which)
+		// the implement reports 158 = 3 (e.g. the element turned off on its own screen): not a refusal "Ask again" can undo
+		row.now = "Disabled";
+		row.hint = who + "turned off on the implement. Turn it on there.";
+		return;
+	}
+	if ((element.channel == 0) && (element.rxState != RxState::Blocked) && (element.rxState != RxState::NotReleased))
+	{
+		// no source: None, a chosen source not available, or Auto finding none (the warning line says which). Blocked and
+		// NotReleased are shown without a source too: the implement isn't on its own rate then
+		return;
 	}
 
 	switch (element.rxState)
 	{
 		case RxState::Starting:
 		case RxState::Active:
-			row.now = hasSetpoint ? "Map " + format_rate(element.ddi, share_of(rate->value, element), vtUnits) : std::string("Map");
+			row.now = hasSetpoint ? "Map " + format_rate(element.ddi, rate->value, vtUnits) : std::string("Map");
 			break;
 
 		case RxState::Default:
@@ -3357,7 +3697,7 @@ void MyTCServer::rate_row_texts(ClientState &state, const RateElement &element, 
 			break;
 
 		case RxState::Fallback:
-			if (onDefaultValue)
+			if (element.hasDefault)
 			{
 				row.now = defaultText;
 				row.hint = who + "no rate from " + sourceName + ", so it's on its default rate. Check the rate source.";
@@ -3461,7 +3801,7 @@ RateAssignmentSnapshot MyTCServer::get_rate_assignments(std::uint8_t vtUnits)
 			row.source = element.assignSource;
 			row.resolved = element.channel;
 			std::string sameType;
-			resolve_rate_source(element, row.autoCandidates, sameType);
+			resolve_rate_source(client.second, element, row.autoCandidates, sameType, row.autoBlock, row.takenBy);
 			row.rxState = element.rxState;
 			if (element.has158)
 			{
@@ -3473,37 +3813,91 @@ RateAssignmentSnapshot MyTCServer::get_rate_assignments(std::uint8_t vtUnits)
 			row.heldRate = element.heldRate;
 			row.applying = applying;
 			row.canAskAgain = can_ask_again(client.second, element);
-			row.share = element.share;
 			rate_row_texts(client.second, element, row, vtUnits);
 			snapshot.rows.push_back(row);
+		}
+	}
+
+	auto unavailableProblem = [](const RateAssignmentRow &row) {
+		const bool unavailable = (row.mode == RateAssignMode::Source) && (row.resolved == 0);
+		return unavailable ? row.label + ": " + rate_source_text(row.source) + " not available" : std::string();
+	};
+	// an Auto row with no source although sources of its type are in use: several sources, another element of its type
+	// on Auto too (any implement), or the only source chosen by another element
+	auto autoProblem = [&snapshot](const RateAssignmentRow &row) {
+		std::string text;
+		if ((row.mode == RateAssignMode::Auto) && ((row.autoBlock == AutoBlock::SeveralSources) || (row.autoBlock == AutoBlock::SameTypeAuto)))
+		{
+			text = row.label + ": choose a source";
+			if (row.resolved != 0)
+			{
+				text += ". It keeps " + rate_source_text(row.resolved) + " until it stops applying";
+			}
+		}
+		else if ((row.mode == RateAssignMode::Auto) && (row.autoBlock == AutoBlock::SourceTaken))
+		{
+			std::uint8_t taken = 0;
+			for (const auto &source : snapshot.sources)
+			{
+				if ((taken == 0) && (source.ddi == row.ddi))
+				{
+					taken = source.id;
+				}
+			}
+			text = row.label + ": " + rate_source_text(taken) + " already feeds " + row.takenBy;
+		}
+		return text;
+	};
+	auto setupProblem = [&](const RateAssignmentRow &row) {
+		const std::string text = unavailableProblem(row);
+		return text.empty() ? autoProblem(row) : text;
+	};
+
+	// blocked by another element of its 158 for want of a source: choosing one is what helps, not the other set to None
+	for (auto &row : snapshot.rows)
+	{
+		if ((row.resolved == 0) && (row.rxState == RxState::Blocked) && !setupProblem(row).empty())
+		{
+			row.hint.clear();
 		}
 	}
 
 	// the warning line: a row's hint, then the setup problems
 	for (const auto &row : snapshot.rows)
 	{
-		if (snapshot.warning.empty() && !row.hint.empty())
+		if (snapshot.warning.empty())
 		{
 			snapshot.warning = row.hint;
 		}
 	}
 	for (const auto &row : snapshot.rows)
 	{
-		if (snapshot.warning.empty() && (row.mode == RateAssignMode::Source) && (row.resolved == 0))
+		if (snapshot.warning.empty())
 		{
-			snapshot.warning = row.label + ": source " + std::to_string(row.source) + " not available";
+			snapshot.warning = unavailableProblem(row);
 		}
 	}
 	for (const auto &row : snapshot.rows)
 	{
-		if (snapshot.warning.empty() && (row.mode == RateAssignMode::Auto) && (row.autoCandidates > 1))
+		if (snapshot.warning.empty())
 		{
-			snapshot.warning = row.label + ": choose a source";
+			snapshot.warning = autoProblem(row);
 		}
 	}
 	if (snapshot.rows.empty())
 	{
 		snapshot.warning = "No implement rate elements";
+	}
+
+	// the setup problems are each row's own hint too (a chosen source not available, an Auto row with no source), so a
+	// page that shows the hint of a pressed row can show them; filled after the warning line, which keeps its order (a
+	// row's problem before a setup problem)
+	for (auto &row : snapshot.rows)
+	{
+		if (row.hint.empty())
+		{
+			row.hint = setupProblem(row);
+		}
 	}
 
 	// the generation moves only when something a page shows changed
@@ -3515,8 +3909,8 @@ RateAssignmentSnapshot MyTCServer::get_rate_assignments(std::uint8_t vtUnits)
 	for (const auto &row : snapshot.rows)
 	{
 		signature << row.clientName << '|' << row.label << '|' << row.elementNumber << '|' << row.ddi << '|' << int(row.mode) << '|' << int(row.source) << '|'
-		          << int(row.resolved) << '|' << int(row.autoCandidates) << '|' << int(row.rxState) << '|' << row.noReply << row.rxError << row.heldRate
-		          << row.notInstalled << row.applying << row.canAskAgain << '|' << int(row.share) << '|' << row.now << '|' << row.hint << ';';
+		          << int(row.resolved) << '|' << int(row.autoCandidates) << '|' << int(row.autoBlock) << '|' << row.takenBy << '|' << int(row.rxState) << '|' << row.noReply << row.rxError << row.heldRate
+		          << row.notInstalled << row.applying << row.canAskAgain << '|' << row.now << '|' << row.hint << ';';
 	}
 	signature << snapshot.warning;
 	std::string &lastSignature = assignmentSignatures[vtUnits]; // texts differ by units: compare with the same units' last call
@@ -3542,7 +3936,7 @@ std::string MyTCServer::rate_assign_result_text(RateAssignResult result)
 	}
 }
 
-RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source, std::uint8_t share)
+RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source)
 {
 	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
 	const bool validChoice = (mode == RateAssignMode::Auto) || (mode == RateAssignMode::None) ||
@@ -3572,29 +3966,9 @@ RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::
 				choiceText = std::to_string(newSource) + " \"" + rateChannels[newSource - 1].name + "\"";
 			}
 			const bool sourceChanged = (element.assignMode != mode) || (element.assignSource != newSource);
-			// a share only means something on a chosen source; a new source starts at 100 unless one is given
-			std::uint8_t newShare = sourceChanged ? 100 : element.share;
-			if ((mode == RateAssignMode::Source) && (share != SHARE_KEEP))
-			{
-				newShare = std::min<std::uint8_t>(share, 100);
-			}
-			if (mode != RateAssignMode::Source)
-			{
-				newShare = 100;
-			}
-
-			if (!sourceChanged && (newShare == element.share))
-			{
-				return RateAssignResult::Unchanged;
-			}
 			if (!sourceChanged)
 			{
-				// share only: allowed while applying, sent at once
-				log("Rate") << elementText << ": share " << int(element.share) << "% -> " << int(newShare) << "%" << std::endl;
-				element.share = newShare;
-				save_rate_assignments(clientName, client.second);
-				apply_share(client.first, element);
-				return RateAssignResult::Done;
+				return RateAssignResult::Unchanged;
 			}
 			if (client.second.is_applying())
 			{
@@ -3603,11 +3977,9 @@ RateAssignResult MyTCServer::set_rate_assignment(std::uint64_t clientName, std::
 			}
 			element.assignMode = mode;
 			element.assignSource = newSource;
-			element.share = newShare;
-			log("Rate") << elementText << ": rate source set to " << choiceText << (newShare < 100 ? ", share " + std::to_string(int(newShare)) + "%" : std::string()) << std::endl;
+			log("Rate") << elementText << ": rate source set to " << choiceText << std::endl;
 			save_rate_assignments(clientName, client.second);
-			match_rate_elements(client.first, client.second, false);
-			apply_share(client.first, element); // the same channel (Auto -> its source) gets no new start: the new share is sent here
+			match_rate_elements(); // every implement: the Auto rule looks at all of them
 			return RateAssignResult::Done;
 		}
 	}
@@ -3629,6 +4001,58 @@ void MyTCServer::send_gnss_quality(std::uint8_t quality)
 			send_set_value(client.first, static_cast<std::uint16_t>(DDI), client.second.get_element_number_for_ddi(DDI), static_cast<std::int32_t>(quality));
 		}
 	}
+}
+
+void MyTCServer::send_guidance_track_data(const GuidanceTrackContext &ctx, std::optional<std::int32_t> lineDeviationMm)
+{
+	std::lock_guard<std::recursive_mutex> lock(clientsMutex);
+	if (!ctx.valid || quiet)
+	{
+		return;
+	}
+
+	for (auto &client : clients)
+	{
+		auto &state = client.second;
+
+		auto trySend = [&](isobus::DataDescriptionIndex ddi, std::int32_t value) {
+			if (state.has_element_number_for_ddi(ddi))
+			{
+				send_set_value(client.first, static_cast<std::uint16_t>(ddi), state.get_element_number_for_ddi(ddi), value);
+			}
+		};
+
+		const std::uint32_t sequenceNumber = state.update_guidance_track_sequence(ctx.actualTrackNumber, ctx.guidanceReferenceLineId);
+
+		// Coherent ordering per the TRACK guideline:
+		// 507 (sequence) -> 508 (ref line ID) -> 509 (actual track) -> 510 (right) -> 511 (left)
+		trySend(isobus::DataDescriptionIndex::GuidanceTrackSequenceNumber, static_cast<std::int32_t>(sequenceNumber));
+		trySend(isobus::DataDescriptionIndex::UniqueGuidanceReferenceLineID, static_cast<std::int32_t>(ctx.guidanceReferenceLineId));
+		trySend(isobus::DataDescriptionIndex::ActualGuidanceTrackNumber, ctx.actualTrackNumber);
+		trySend(isobus::DataDescriptionIndex::GuidanceTrackNumberToTheRight, ctx.trackNumberRight);
+		trySend(isobus::DataDescriptionIndex::GuidanceTrackNumberToTheLeft, ctx.trackNumberLeft);
+		if (ctx.swathWidthMm != 0)
+		{
+			trySend(isobus::DataDescriptionIndex::GuidanceLineSwathWidth, static_cast<std::int32_t>(ctx.swathWidthMm));
+		}
+		if (lineDeviationMm.has_value())
+		{
+			trySend(isobus::DataDescriptionIndex::GuidanceLineDeviation, *lineDeviationMm);
+		}
+	}
+}
+
+void MyTCServer::apply_track_control_state(std::shared_ptr<isobus::ControlFunction> client, ClientState &state, bool enabled)
+{
+	constexpr auto DDI = isobus::DataDescriptionIndex::TrackControlState;
+	// Only clients that agreed on a track control level get commanded.
+	if (quiet || !state.is_track_negotiation_complete() || !state.has_element_number_for_ddi(DDI))
+	{
+		return;
+	}
+	// DDI 515 values: 0 = manual/off, 1 = automatic/on
+	send_set_value(client, static_cast<std::uint16_t>(DDI), state.get_element_number_for_ddi(DDI), enabled ? 1 : 0);
+	log("TC") << "Track control state=" << (enabled ? "On" : "Off") << std::endl;
 }
 
 void MyTCServer::send_section_setpoint_states(std::shared_ptr<isobus::ControlFunction> client, std::uint8_t ddiOffset, bool forceWorkState)
