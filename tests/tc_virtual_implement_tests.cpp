@@ -220,9 +220,19 @@ namespace
 		}
 	}
 
+	std::map<std::pair<std::uint16_t, std::uint16_t>, std::size_t> requestsSeen; // the implement asked for a value, by (element, DDI)
+
+	std::size_t requests_seen(std::uint16_t element, std::uint16_t ddi)
+	{
+		std::lock_guard<std::mutex> lock(commandsMutex);
+		const auto it = requestsSeen.find({ element, ddi });
+		return (it == requestsSeen.end()) ? 0 : it->second;
+	}
+
 	bool on_request_value(std::uint16_t element, std::uint16_t ddi, std::int32_t &value, void *)
 	{
 		std::lock_guard<std::mutex> lock(commandsMutex);
+		requestsSeen[{ element, ddi }]++;
 		if (implementSilent.count({ element, ddi }) != 0)
 		{
 			return false; // no reply, and no on-change report
@@ -298,6 +308,7 @@ protected:
 			implementState.clear();
 			implementKeeps.clear();
 			implementSilent.clear();
+			requestsSeen.clear();
 		}
 		isobus::SystemTiming::override_time_source(&fakeClock);
 
@@ -541,7 +552,10 @@ namespace
 		bool own287 = false; ///< DDI 287 on the bin itself
 		std::int32_t defaultRate = -1; ///< Default rate (DDI 3 / 8 / 13), -1 = none
 		bool liveDefault = false; ///< The default as process data the TC requests (else a DDOP property)
+		bool liveDefaultOnRequest = false; ///< The live default has no trigger: the TC can only ask for it (requests_seen counts only its asks)
 		std::uint16_t totalDdi = 0; ///< With an actual rate (DDI + 1) and this total, both reported on change; 0 = neither
+		std::string name; ///< The designator, empty = "Bin <n>"
+		bool width = false; ///< DDI 67 (actual working width, mm) on the bin, reported on change
 	};
 
 	struct RateShape
@@ -571,9 +585,9 @@ namespace
 		ok = ok && pool->add_device_element("Section", RATE_SECTION_NUMBER, BOOM_ID, Element::Type::Section, SECTION_ID);
 
 		std::uint16_t nextId = PROCESS_DATA_ID;
-		auto add_process_data = [&](std::uint16_t ddi, std::uint16_t parentId) {
+		auto add_process_data = [&](std::uint16_t ddi, std::uint16_t parentId, std::uint8_t trigger = static_cast<std::uint8_t>(Trigger::OnChange)) {
 			const std::uint16_t id = nextId++;
-			ok = ok && pool->add_device_process_data("PD", ddi, isobus::NULL_OBJECT_ID, static_cast<std::uint8_t>(Properties::Settable), static_cast<std::uint8_t>(Trigger::OnChange), id);
+			ok = ok && pool->add_device_process_data("PD", ddi, isobus::NULL_OBJECT_ID, static_cast<std::uint8_t>(Properties::Settable), trigger, id);
 			std::static_pointer_cast<Element>(pool->get_object_by_id(parentId))->add_reference_to_child_object(id);
 		};
 
@@ -598,7 +612,7 @@ namespace
 		{
 			const Bin &bin = shape.bins[i];
 			const auto id = static_cast<std::uint16_t>(BIN_ID + i);
-			const std::string name = "Bin " + std::to_string(i + 1);
+			const std::string name = bin.name.empty() ? "Bin " + std::to_string(i + 1) : bin.name;
 			ok = ok && pool->add_device_element(name, static_cast<std::uint16_t>(FIRST_BIN_NUMBER + i), BOOM_ID, Element::Type::Bin, id);
 			add_process_data(bin.ddi, id);
 			if (bin.own158)
@@ -609,6 +623,10 @@ namespace
 			{
 				add_process_data(DDI_RX_SOURCE, id);
 			}
+			if (bin.width)
+			{
+				add_process_data(static_cast<std::uint16_t>(isobus::DataDescriptionIndex::ActualWorkingWidth), id);
+			}
 			if (bin.totalDdi != 0)
 			{
 				add_process_data(static_cast<std::uint16_t>(bin.ddi + 1), id);
@@ -616,7 +634,7 @@ namespace
 			}
 			if (bin.defaultRate >= 0 && bin.liveDefault)
 			{
-				add_process_data(static_cast<std::uint16_t>(bin.ddi + 2), id);
+				add_process_data(static_cast<std::uint16_t>(bin.ddi + 2), id, bin.liveDefaultOnRequest ? 0 : static_cast<std::uint8_t>(Trigger::OnChange));
 				set_implement_state(static_cast<std::uint16_t>(FIRST_BIN_NUMBER + i), static_cast<std::uint16_t>(bin.ddi + 2), bin.defaultRate);
 			}
 			else if (bin.defaultRate >= 0)
@@ -760,7 +778,10 @@ protected:
 			{
 				tc->update_rate_setpoints(); // as the app's main loop: not while the TC is quiet
 			}
-			client->update();
+			if (client)
+			{
+				client->update(); // none before connect()
+			}
 			sinceRepeatMs += 10;
 			if (sinceRepeatMs >= 1000)
 			{
@@ -834,9 +855,9 @@ protected:
 
 	// ---- rate sources (part 2) ----
 
-	RateAssignResult assign(std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source = 0, std::uint8_t share = MyTCServer::SHARE_KEEP)
+	RateAssignResult assign(std::uint16_t elementNumber, std::uint16_t ddi, RateAssignMode mode, std::uint8_t source = 0)
 	{
-		return tc->set_rate_assignment(clientNAME.get_full_name(), elementNumber, ddi, mode, source, share);
+		return tc->set_rate_assignment(clientNAME.get_full_name(), elementNumber, ddi, mode, source);
 	}
 
 	RateAssignmentRow row_of(std::uint16_t elementNumber, std::uint8_t vtUnits = 0xFF)
@@ -1427,6 +1448,36 @@ TEST_F(RateImplement, OnChangeActualsStayValid)
 	EXPECT_EQ(123500, actual.total);
 }
 
+// Two elements on one channel are side by side, each at the full rate: the channel's rate is weighted by width
+// (6 m at 1000 and 12 m at 1300 = 1200), the plain mean when a width is unknown (1150).
+TEST_F(RateImplement, SideBySideRateIsWidthWeighted)
+{
+	start({ .bins = { { .ddi = 6, .totalDdi = 352, .width = true }, { .ddi = 6, .totalDdi = 352, .width = true } } });
+	ASSERT_FALSE(HasFatalFailure());
+	tc->update_rate_channel_info(2, 0, ""); // one mass source: both bins chosen onto it (a group)
+	rc[2].ddi = 0;
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1));
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 6, RateAssignMode::Source, 1));
+	set_rate(1, 1200);
+	pump(2000);
+
+	constexpr auto WIDTH = static_cast<std::uint16_t>(isobus::DataDescriptionIndex::ActualWorkingWidth);
+	set_implement_state(bin(1), WIDTH, 6000);
+	set_implement_state(bin(2), WIDTH, 12000);
+	set_implement_state(bin(1), 7, 1000);
+	set_implement_state(bin(2), 7, 1300);
+	pump(1500);
+	auto actual = actuals(1);
+	EXPECT_EQ(2, actual.elements);
+	EXPECT_NE(0, actual.flags & 0x01) << "rate valid";
+	EXPECT_EQ(1200, actual.rate) << "width-weighted";
+
+	set_implement_state(bin(2), WIDTH, 0); // a width not known (0)
+	pump(1500);
+	actual = actuals(1);
+	EXPECT_EQ(1150, actual.rate) << "the plain mean";
+}
+
 // An AOG user without RateController gets no rate subscriptions and no rate messages; they start once RC is heard.
 TEST_F(RateImplement, NothingForRatesUntilRcIsHeard)
 {
@@ -1467,7 +1518,7 @@ TEST_F(RateImplement, DefaultOnElementZeroIsUsed)
 	EXPECT_EQ(1u, count(take_commands_in_order(), bin(1), 6, 700));
 }
 
-// ---- Rate sources (part 2): which source drives each element, shares, the page's rows ----
+// ---- Rate sources (part 2): which source drives each element, the page's rows ----
 
 // ---- Choosing a source ----
 
@@ -1626,37 +1677,6 @@ TEST_F(RateImplement, SourceChangeWhileApplyingIsRefused)
 	EXPECT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::None)) << "allowed once it stops applying";
 }
 
-TEST_F(RateImplement, ShareOnlyChangeWhileApplyingIsSentAtOnce)
-{
-	start({ .bins = { { .ddi = 6, .own158 = true } }, .boom161 = true });
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1));
-	set_rate(1, 1000);
-	pump(4000);
-	ASSERT_EQ(RxState::Active, state_of(bin(1)));
-	set_applying(true);
-	settle();
-
-	EXPECT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 50));
-	pump(200);
-	EXPECT_LE(1u, count(take_commands_in_order(), bin(1), 6, 500)) << "half of RC's rate, sent at once";
-	EXPECT_EQ(50, row_of(bin(1)).share);
-}
-
-TEST_F(RateImplement, SourceChangeResetsTheShare)
-{
-	start({ .bins = { { .ddi = 1, .own158 = true } } });
-	second_volume_product();
-
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Source, 1, 60));
-	EXPECT_EQ(60, row_of(bin(1)).share);
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Source, 2));
-	EXPECT_EQ(100, row_of(bin(1)).share) << "a new source starts at 100";
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Source, 1, 40));
-	EXPECT_EQ(40, row_of(bin(1)).share) << "unless a share comes with it";
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Auto));
-	EXPECT_EQ(100, row_of(bin(1)).share) << "Auto is always 100";
-}
-
 TEST_F(RateImplement, UnchangedAndNotFoundResults)
 {
 	start({ .bins = { { .ddi = 6, .own158 = true } } });
@@ -1670,127 +1690,99 @@ TEST_F(RateImplement, UnchangedAndNotFoundResults)
 	EXPECT_EQ("", MyTCServer::rate_assign_result_text(RateAssignResult::Unchanged));
 }
 
-// ---- Shares ----
+// ---- Live default rate (DDI 3 / 8 / 13 as process data) ----
 
-TEST_F(RateImplement, ShareScalesTheSetpoint)
+// Bench 2026-12-13: the Teensy stand-in answers no request for 3 s after its pool is activated, so the one request made
+// at activation was lost. Asked again every 1 s until it arrives. The implement connects after the TC has been running
+// a while: the asking starts at its activation.
+TEST_F(RateImplement, LiveDefaultAnsweredLateIsAskedAgain)
 {
-	start({ .bins = { { .ddi = 6, .own158 = true } } });
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 60));
+	pump(5000); // the TC running before the implement connects
+	set_implement_silent(bin(1), 8, true);
+	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800, .liveDefault = true, .liveDefaultOnRequest = true } } });
+	ASSERT_FALSE(HasFatalFailure());
+	pump(1000);
+	EXPECT_LE(2u, requests_seen(bin(1), 8)) << "asked again";
+	EXPECT_FALSE(rate_elements()[0].hasDefault) << "not known yet";
+
+	set_implement_silent(bin(1), 8, false); // it answers now
+	pump(2000);
+	EXPECT_TRUE(rate_elements()[0].hasDefault) << "arrived";
+	const auto asked = requests_seen(bin(1), 8);
+	pump(3000);
+	EXPECT_EQ(asked, requests_seen(bin(1), 8)) << "no more asking once it arrived";
+
 	set_rate(1, 1000);
-	pump(4000);
-
-	const auto commands = take_commands_in_order();
-	EXPECT_EQ(RxState::Active, state_of(bin(1)));
-	EXPECT_LE(1u, count(commands, bin(1), 6, 600)) << "60% of RC's rate";
-	EXPECT_EQ(0u, count(commands, bin(1), 6, 1000)) << "never the full rate";
-	EXPECT_EQ("Map 6.00 kg/ha", row_of(bin(1)).now) << "the target after its share";
-}
-
-TEST_F(RateImplement, ShareScalesTheDefaultOffTheMap)
-{
-	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800 } } });
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 50));
-	set_rate(1, 1000);
-	pump(4000);
-	ASSERT_EQ(RxState::Active, state_of(bin(1)));
-	settle();
-
+	pump(3000);
+	take_commands_in_order();
 	off_map(1);
-	pump(3000);
-	const auto commands = take_commands_in_order();
-	EXPECT_EQ(RxState::Default, state_of(bin(1)));
-	EXPECT_EQ(1u, count(commands, bin(1), DDI_RX_SOURCE, 2));
-	EXPECT_LE(1u, count(commands, bin(1), 6, 400)) << "50% of its default";
-	EXPECT_EQ(0u, count(commands, bin(1), 6, 800));
-	EXPECT_EQ("Default 4.00 kg/ha", row_of(bin(1)).now);
-	EXPECT_EQ(0, actuals(1).states & RateChannelState::ShareKept) << "off the map it is on its default anyway";
+	pump(2000);
+	EXPECT_LE(1u, count(take_commands_in_order(), bin(1), 6, 800)) << "off the map: the default it asked for";
 }
 
-// G1: a share below 100 is never handed back (its own rate is the product's full rate): default x share, or 0.
-TEST_F(RateImplement, ShareBelow100IsNeverHandedBack)
+// No cap: after 10 s it asks every 10 s, and a default that comes much later is still used.
+TEST_F(RateImplement, LiveDefaultStillAskedAfterTenSeconds)
 {
-	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800 }, { .ddi = 1, .own158 = true, .own287 = true } } });
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 60));
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 1, RateAssignMode::Source, 2, 50));
-	both_active();
-	settle();
+	set_implement_silent(bin(1), 8, true);
+	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800, .liveDefault = true, .liveDefaultOnRequest = true } } });
+	ASSERT_FALSE(HasFatalFailure());
+	pump(10000); // past the fast 10 s from the first ask
+	const auto fast = requests_seen(bin(1), 8);
+	EXPECT_LE(8u, fast) << "about one a second at first";
+	pump(19500);
+	const auto slow = requests_seen(bin(1), 8) - fast;
+	EXPECT_LE(1u, slow) << "still asking";
+	EXPECT_GE(3u, slow) << "every 10 s now";
 
-	vr_off(1);
-	vr_off(2);
-	pump(4000);
-	const auto commands = take_commands_in_order();
-	EXPECT_EQ(0u, count(commands, bin(1), DDI_RX_STATE, 0)) << "not handed back";
-	EXPECT_EQ(0u, count(commands, bin(2), DDI_RX_STATE, 0)) << "not handed back";
-	EXPECT_EQ(1u, count(commands, bin(1), DDI_RX_SOURCE, 2));
-	EXPECT_EQ(1u, count(commands, bin(2), DDI_RX_SOURCE, 2));
-	EXPECT_LE(1u, count(commands, bin(1), 6, 480)) << "60% of its default";
-	EXPECT_LE(1u, count(commands, bin(2), 1, 0)) << "no default: a real 0, not its own full rate";
-	EXPECT_EQ(RxState::Default, state_of(bin(1)));
-	EXPECT_EQ(RxState::Default, state_of(bin(2)));
-	EXPECT_NE(0, actuals(1).states & RateChannelState::ShareKept);
-	EXPECT_NE(0, actuals(2).states & RateChannelState::ShareKept);
-
-	settle();
-	pump(3000);
-	EXPECT_EQ(0u, count_to(take_commands_in_order(), bin(1), DDI_RX_STATE)) << "RC's repeated VR off changes nothing";
+	set_implement_silent(bin(1), 8, false);
+	pump(11000);
+	EXPECT_TRUE(rate_elements()[0].hasDefault) << "used when it arrives, however late";
 }
 
-// G2 (decided 2026-12-05): a stored share below 100 with no RC goes to default x share as soon as the pool is active.
-TEST_F(RateImplement, StoredShareWithoutRcGoesToDefaultAtActivation)
+// Without RC nothing is asked (no rate traffic for an AOG user without RC).
+TEST_F(RateImplement, LiveDefaultNotAskedWithoutRc)
 {
-	write_stored_assignments(R"({ "elements": [ { "element": 10, "ddi": 6, "mode": "source", "source": 1, "share": 60 } ] })");
-	connect(build_rate_pool({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800 } } }, clientNAME), 1);
+	set_implement_silent(bin(1), 8, true);
+	connect(build_rate_pool({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800, .liveDefault = true } } }, clientNAME), 1);
+	ASSERT_FALSE(HasFatalFailure());
+	pump(3000);
+	EXPECT_EQ(0u, requests_seen(bin(1), 8));
+}
+
+// Implement A (a mass bin whose default never comes) is replaced by implement B (a volume bin): A's asking stops with
+// it, and B asks for its own default.
+TEST_F(RateImplement, NextImplementAsksForItsOwnDefault)
+{
+	set_implement_silent(bin(1), 8, true);
+	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800, .liveDefault = true, .liveDefaultOnRequest = true } } });
 	ASSERT_FALSE(HasFatalFailure());
 	pump(2000);
+	ASSERT_LE(2u, requests_seen(bin(1), 8)) << "A: asking";
 
-	const auto commands = take_commands_in_order();
-	EXPECT_EQ(RxState::Default, state_of(bin(1)));
-	EXPECT_EQ(1u, count(commands, bin(1), DDI_RX_STATE, 1)) << "prescription control, before RC is heard";
-	EXPECT_EQ(1u, count(commands, bin(1), DDI_RX_SOURCE, 2));
-	EXPECT_LE(1u, count(commands, bin(1), 6, 480)) << "60% of its default";
-	EXPECT_EQ(0u, count(commands, bin(1), DDI_RX_STATE, 0)) << "never handed back";
+	lastShape = { .bins = { { .ddi = 1, .own158 = true, .own287 = true, .defaultRate = 300, .liveDefault = true, .liveDefaultOnRequest = true } } };
+	take_commands_in_order();
+	reconnect();
+	ASSERT_FALSE(HasFatalFailure());
+	const auto askedA = requests_seen(bin(1), 8);
+	pump(3000);
+	EXPECT_EQ(askedA, requests_seen(bin(1), 8)) << "A's asking stopped with it";
+	EXPECT_LE(1u, requests_seen(bin(1), 3)) << "B asked for its own";
+	EXPECT_TRUE(rate_elements()[0].hasDefault) << "B's default arrived";
 }
 
-// With one 158 over both bins, a bin below 100 keeps it on; the bin at 100 is BLOCKED at its default.
-TEST_F(RateImplement, ShareKeepsASharedBoom158On)
+// A file written while shares existed: its "share" is not read, the element gets RC's full rate.
+TEST_F(RateImplement, OldStoredShareIsIgnored)
 {
-	start(shared_boom());
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 60));
-	both_active();
-	settle();
-
-	vr_off(1);
-	vr_off(2);
-	pump(4000);
-	const auto commands = take_commands_in_order();
-	EXPECT_EQ(0u, count_to(commands, BOOM_ELEMENT_NUMBER, DDI_RX_STATE)) << "the shared 158 stays 1";
-	EXPECT_EQ(RxState::Default, state_of(bin(1)));
-	EXPECT_LE(1u, count(commands, bin(1), 6, 480)) << "60% of its default";
-	EXPECT_EQ(RxState::Blocked, state_of(bin(2)));
-	EXPECT_LE(1u, count(commands, bin(2), 1, 300)) << "its full default";
-	EXPECT_EQ("Bin 2: shares rate control with Bin 1, so it stays on its default rate. To use the implement's own rate, set Bin 1 to None too.", row_of(bin(2)).hint);
-}
-
-TEST_F(RateImplement, ShareBackTo100HandsBackOneKeptOnlyForItsShare)
-{
-	start({ .bins = { { .ddi = 6, .own158 = true, .own287 = true, .defaultRate = 800 } } });
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 60));
+	write_stored_assignments(R"({ "elements": [ { "element": 10, "ddi": 6, "mode": "source", "source": 1, "share": 60 } ] })");
+	start({ .bins = { { .ddi = 6, .own158 = true } } });
+	ASSERT_FALSE(HasFatalFailure());
+	EXPECT_EQ(RateAssignMode::Source, row_of(bin(1)).mode);
 	set_rate(1, 1000);
 	pump(4000);
-	vr_off(1);
-	pump(3000);
-	ASSERT_EQ(RxState::Default, state_of(bin(1)));
-	ASSERT_NE(0, actuals(1).states & RateChannelState::ShareKept);
-	settle();
-
-	EXPECT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1, 100));
-	pump(2000);
 	const auto commands = take_commands_in_order();
-	EXPECT_EQ(1u, count(commands, bin(1), DDI_RX_STATE, 0)) << "handed back now: VR is off";
-	EXPECT_EQ(0u, count(commands, bin(1), 6, 0));
-	EXPECT_EQ(RxState::Off, state_of(bin(1)));
-	EXPECT_EQ(0, actuals(1).states & RateChannelState::ShareKept);
-	EXPECT_EQ("Own rate", row_of(bin(1)).now);
+	EXPECT_EQ(RxState::Active, state_of(bin(1)));
+	EXPECT_LE(1u, count(commands, bin(1), 6, 1000)) << "the full rate";
+	EXPECT_EQ(0u, count(commands, bin(1), 6, 600));
 }
 
 // ---- Stored per implement ----
@@ -1799,7 +1791,7 @@ TEST_F(RateImplement, ChoiceSurvivesAReconnect)
 {
 	start({ .bins = { { .ddi = 1, .own158 = true } } });
 	second_volume_product();
-	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Source, 2, 60));
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::Source, 2));
 	EXPECT_TRUE(std::filesystem::exists(assignments_path()));
 
 	reconnect();
@@ -1807,22 +1799,65 @@ TEST_F(RateImplement, ChoiceSurvivesAReconnect)
 	const auto row = row_of(bin(1));
 	EXPECT_EQ(RateAssignMode::Source, row.mode);
 	EXPECT_EQ(2, row.source);
-	EXPECT_EQ(60, row.share);
 	EXPECT_EQ(2, row.resolved);
 }
 
-TEST_F(RateImplement, StoredChoiceForAGoneOrChangedElementDropsToAuto)
+// A choice for an element the pool doesn't have now is kept in the file (a tank removed and added later comes back with
+// its choice, not Auto); the element itself is on Auto meanwhile.
+TEST_F(RateImplement, StoredChoiceForAGoneOrChangedElementIsKeptForLater)
 {
-	write_stored_assignments(R"({ "elements": [ { "element": 10, "ddi": 6, "mode": "none" }, { "element": 99, "ddi": 1, "mode": "none" } ] })");
+	write_stored_assignments(R"({ "elements": [ { "element": 10, "ddi": 6, "mode": "none" }, { "element": 99, "ddi": 1, "mode": "source", "source": 1 } ] })");
 	start({ .bins = { { .ddi = 1, .own158 = true } } }); // element 10 is a volume bin now; element 99 is gone
 	const auto row = row_of(bin(1));
 	EXPECT_EQ(RateAssignMode::Auto, row.mode);
 	EXPECT_EQ(1, row.resolved);
 
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::None)); // a save
 	std::ifstream file(assignments_path());
 	ASSERT_TRUE(file.is_open());
-	const auto stored = nlohmann::json::parse(file);
-	EXPECT_TRUE(stored.value("elements", nlohmann::json::array()).empty()) << "the file is rewritten without them";
+	const auto stored = nlohmann::json::parse(file).value("elements", nlohmann::json::array());
+	ASSERT_EQ(3u, stored.size()) << "the new choice and both absent ones";
+	bool keptGone = false;
+	bool keptOtherDdi = false;
+	for (const auto &entry : stored)
+	{
+		keptGone = keptGone || (entry.value("element", 0) == 99 && entry.value("source", 0) == 1);
+		keptOtherDdi = keptOtherDdi || (entry.value("element", 0) == 10 && entry.value("ddi", 0) == 6);
+	}
+	EXPECT_TRUE(keptGone) << "element 99 with its source 1";
+	EXPECT_TRUE(keptOtherDdi) << "element 10 as a mass bin";
+}
+
+TEST_F(RateImplement, StoredChoiceComesBackWithItsElement)
+{
+	write_stored_assignments(R"({ "elements": [ { "element": 11, "ddi": 1, "mode": "source", "source": 2 } ] })");
+	start({ .bins = { { .ddi = 6, .own158 = true } } }); // no element 11
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::None)); // a save without element 11 in the pool
+
+	lastShape = { .bins = { { .ddi = 6, .own158 = true }, { .ddi = 1, .own158 = true } } }; // the tank is back
+	reconnect();
+	ASSERT_FALSE(HasFatalFailure());
+	const auto row = row_of(bin(2));
+	EXPECT_EQ(RateAssignMode::Source, row.mode);
+	EXPECT_EQ(2, row.source);
+}
+
+// A designator that isn't valid UTF-8 (Latin-1 "Dünger") must not leave the file empty.
+TEST_F(RateImplement, Latin1DesignatorIsStored)
+{
+	start({ .bins = { { .ddi = 1, .own158 = true, .name = "D\xFCnger" } } });
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 1, RateAssignMode::None));
+
+	std::ifstream file(assignments_path());
+	ASSERT_TRUE(file.is_open());
+	const auto stored = nlohmann::json::parse(file).value("elements", nlohmann::json::array());
+	ASSERT_EQ(1u, stored.size());
+	EXPECT_EQ("none", stored[0].value("mode", std::string()));
+	EXPECT_FALSE(std::filesystem::exists(assignments_path().string() + ".tmp"));
+
+	reconnect();
+	ASSERT_FALSE(HasFatalFailure());
+	EXPECT_EQ(RateAssignMode::None, row_of(bin(1)).mode);
 }
 
 TEST_F(RateImplement, UnreadableStoredFileIsAllAuto)
@@ -2046,6 +2081,175 @@ TEST_F(RateImplement, WarningLineShowsTheFirstProblem)
 	EXPECT_EQ("Bin 2: source 3 not available", warning()) << "then the setup problem";
 
 	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 1, RateAssignMode::Auto));
+	EXPECT_EQ("", warning());
+}
+
+// An element turned off on the implement (158 = 3, not installed) is "Disabled", not "Refused": Ask again can't undo it.
+TEST_F(RateImplement, NotInstalledShowsDisabled)
+{
+	start({ .bins = { { .ddi = 6, .own158 = true }, { .ddi = 1, .own158 = true } } });
+	set_implement_keeps(bin(2), DDI_RX_STATE, 3);
+	set_rate(1, 1000);
+	set_rate(2, 500);
+	pump(5000);
+	ASSERT_EQ(RxState::Active, state_of(bin(1)));
+
+	const auto row = row_of(bin(2));
+	EXPECT_TRUE(row.notInstalled);
+	EXPECT_EQ("Disabled", row.now);
+	EXPECT_EQ("Bin 2: turned off on the implement. Turn it on there.", row.hint);
+	EXPECT_FALSE(row.canAskAgain);
+	EXPECT_EQ(row.hint, warning());
+	EXPECT_EQ(0u, tc->ask_again_all()) << "nothing to ask again";
+
+	set_implement_keeps(bin(2), DDI_RX_STATE, -1); // turned on again on the implement
+	set_implement_state(bin(2), DDI_RX_STATE, 0);
+	pump(3000);
+	EXPECT_NE("Disabled", row_of(bin(2)).now);
+}
+
+// #168: a page shows a pressed row's hint, so a row that needs a source has its own, while the warning line keeps its
+// order (Bin 1's refusal first).
+TEST_F(RateImplement, RowWithASetupProblemHasItsOwnHint)
+{
+	start({ .bins = { { .ddi = 6, .own158 = true }, { .ddi = 1, .own158 = true } } });
+	tc->update_rate_channel_info(3, 1, "Product 3"); // a second volume source: Bin 2 on Auto finds two
+	rc[3].ddi = 1;
+	set_implement_keeps(bin(1), DDI_RX_STATE, 0);
+	set_rate(1, 1000);
+	pump(5000);
+	ASSERT_EQ(RxState::Refused, state_of(bin(1)));
+
+	EXPECT_EQ("Bin 2: choose a source", row_of(bin(2)).hint);
+	EXPECT_EQ(row_of(bin(1)).hint, warning()) << "the refusal still comes first";
+	EXPECT_NE(row_of(bin(1)).hint, row_of(bin(2)).hint);
+
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 1, RateAssignMode::Source, 4)); // source 4 isn't announced
+	EXPECT_EQ("Bin 2: source 4 not available", row_of(bin(2)).hint);
+	EXPECT_EQ(row_of(bin(1)).hint, warning()) << "the refusal still comes first";
+
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 1, RateAssignMode::Source, 3));
+	EXPECT_EQ("", row_of(bin(2)).hint) << "an available source chosen: no hint";
+}
+
+// ---- The Auto rule: Auto never puts two elements of one type on one source ----
+
+class RateAutoRule : public RateImplement
+{
+protected:
+	// Two mass bins and only one mass source (channel 1): start() announced channel 2 too, so take it away.
+	void two_mass_bins_one_source()
+	{
+		start({ .bins = { { .ddi = 6, .own158 = true }, { .ddi = 6, .own158 = true } } });
+		ASSERT_FALSE(HasFatalFailure());
+		tc->update_rate_channel_info(2, 0, "");
+		rc[2].ddi = 0;
+		set_rate(1, 1000);
+		pump(4000);
+	}
+};
+
+TEST_F(RateAutoRule, TwoSameTypeBinsOnAutoWithOneSourceMatchNone)
+{
+	two_mass_bins_one_source();
+	ASSERT_FALSE(HasFatalFailure());
+
+	const auto commands = take_commands_in_order();
+	EXPECT_EQ(0u, count_to(commands, bin(1), 6)) << "no setpoint for bin 1";
+	EXPECT_EQ(0u, count_to(commands, bin(2), 6)) << "no setpoint for bin 2";
+	for (std::size_t i = 1; i <= 2; i++)
+	{
+		const auto row = row_of(bin(i));
+		EXPECT_EQ(0, row.resolved) << "bin " << i;
+		EXPECT_EQ(1, row.autoCandidates) << "bin " << i << ": one source of its type";
+		EXPECT_EQ(AutoBlock::SameTypeAuto, row.autoBlock) << "bin " << i;
+		EXPECT_EQ("Bin " + std::to_string(i) + ": choose a source", row.hint);
+	}
+	EXPECT_EQ("Bin 1: choose a source", warning());
+}
+
+TEST_F(RateAutoRule, SecondSourceOfTheTypeKeepsThemUnassigned)
+{
+	two_mass_bins_one_source();
+	ASSERT_FALSE(HasFatalFailure());
+	tc->update_rate_channel_info(2, 6, "Product 2");
+	rc[2].ddi = 6;
+	set_rate(2, 500);
+	pump(3000);
+
+	const auto commands = take_commands_in_order();
+	EXPECT_EQ(0u, count_to(commands, bin(1), 6));
+	EXPECT_EQ(0u, count_to(commands, bin(2), 6));
+	for (std::size_t i = 1; i <= 2; i++)
+	{
+		const auto row = row_of(bin(i));
+		EXPECT_EQ(0, row.resolved) << "bin " << i;
+		EXPECT_EQ(AutoBlock::SeveralSources, row.autoBlock) << "bin " << i;
+		EXPECT_EQ("Bin " + std::to_string(i) + ": choose a source", row.hint);
+	}
+}
+
+TEST_F(RateAutoRule, OneBinChosenLeavesTheOtherWithAlreadyFeeds)
+{
+	two_mass_bins_one_source();
+	ASSERT_FALSE(HasFatalFailure());
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1));
+	pump(4000);
+
+	EXPECT_EQ(RxState::Active, state_of(bin(1))) << "the chosen bin gets the source";
+	const auto commands = take_commands_in_order();
+	EXPECT_LE(1u, count(commands, bin(1), 6, 1000));
+	EXPECT_EQ(0u, count_to(commands, bin(2), 6)) << "the other stays without a source";
+
+	const auto row = row_of(bin(2));
+	EXPECT_EQ(0, row.resolved);
+	EXPECT_EQ(AutoBlock::SourceTaken, row.autoBlock);
+	EXPECT_EQ("Bin 1", row.takenBy);
+	EXPECT_EQ("Bin 2: source 1 already feeds Bin 1", row.hint);
+	EXPECT_EQ("Bin 2: source 1 already feeds Bin 1", warning());
+	EXPECT_EQ("", row_of(bin(1)).hint);
+}
+
+TEST_F(RateAutoRule, OtherBinSetToNoneLetsTheAutoBinMatch)
+{
+	two_mass_bins_one_source();
+	ASSERT_FALSE(HasFatalFailure());
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 6, RateAssignMode::None));
+	pump(4000);
+
+	EXPECT_EQ(RxState::Active, state_of(bin(1)));
+	const auto row = row_of(bin(1));
+	EXPECT_EQ(RateAssignMode::Auto, row.mode);
+	EXPECT_EQ(1, row.resolved);
+	EXPECT_EQ(AutoBlock::None, row.autoBlock);
+	EXPECT_EQ("", warning());
+}
+
+TEST_F(RateAutoRule, ChoosingBothOnOneSourceIsTaken)
+{
+	two_mass_bins_one_source();
+	ASSERT_FALSE(HasFatalFailure());
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(1), 6, RateAssignMode::Source, 1));
+	ASSERT_EQ(RateAssignResult::Done, assign(bin(2), 6, RateAssignMode::Source, 1)) << "the operator's group: never refused";
+	pump(4000);
+
+	EXPECT_EQ(RxState::Active, state_of(bin(1)));
+	EXPECT_EQ(RxState::Active, state_of(bin(2)));
+	EXPECT_EQ(1, row_of(bin(2)).resolved);
+	EXPECT_EQ("", warning());
+}
+
+TEST_F(RateAutoRule, OtherTypeIsNotCounted)
+{
+	start({ .bins = { { .ddi = 6, .own158 = true }, { .ddi = 1, .own158 = true } } });
+	ASSERT_FALSE(HasFatalFailure());
+	set_rate(1, 1000);
+	set_rate(2, 400);
+	pump(4000);
+
+	EXPECT_EQ(RxState::Active, state_of(bin(1)));
+	EXPECT_EQ(RxState::Active, state_of(bin(2)));
+	EXPECT_EQ(AutoBlock::None, row_of(bin(1)).autoBlock);
 	EXPECT_EQ("", warning());
 }
 
